@@ -10,9 +10,15 @@ importers:
 
   apps/api:
     dependencies:
+      '@payblo/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       fastify:
         specifier: 5.12.8
         version: 5.12.8
+      viem:
+        specifier: 2.58.10
+        version: 2.58.10(typescript@7.0.2)
     devDependencies:
       '@types/node':
         specifier: 22.20.7

@@ -8,9 +8,8 @@ Hedera testnet, with payroll on the same engine later.
 **Current phase: 2 — settlement contracts.**
 
 `SettlementVault` holds customer funds for one settlement token.
-`SettlerRegistry` holds settler bonds in that same token. Quotes and
-attestations use EIP-712. Nothing here calls Hedera, a payout provider,
-or an AI model.
+`SettlerRegistry` holds settler bonds in that same token. The API can
+also price and rank settler quotes off chain. It does not submit them.
 
 The protocol rules live in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -67,6 +66,14 @@ forge build --sizes --root contracts
 
 `GET /healthz` returns `{ "status": "ok" }` when the API process is up.
 It does not check a database or a chain.
+
+## Agent market
+
+The API can price a payout, sign a quote, and rank settlers without sending a transaction. Alpha uses a 10 bps base fee and a 5 bps liquidity premium. Beta uses 100 and 40. Gamma adds `utilizationBps * 100 / 10_000` to its liquidity premium. Every strategy also adds a risk term and the estimated provider and operating costs. The requested total debit is the same for every quote in one auction. INR paise are `principalUsdc * paiseNumerator / usdcDenominator`, rounded down.
+
+Eligibility rejects a bad signature, the wrong order, attempt, commitment, or asset, an expired quote, a stale FX rate, a fee or debit above the customer limits, and an agent that is inactive or short of bond or simulated fiat. ENS is not resolved. The vault remains the on-chain authority.
+
+BEST_PRICE ranks by recipient paise. Hard eligibility limits still apply, and risk or latency do not change that ranking. BALANCED and CONSERVATIVE subtract a failure penalty and a latency penalty, at 1x and 4x. The failure rate is `(observed final failures + 1) * 10_000 / (observed terminal samples + 20)`. The prior is one failure in twenty samples, which is 500 bps. Pending, unknown, and synthetic rows are not samples. A settler's own quoted risk is not this rate. Equal scores break toward the lower fee, then the settler address, then the quote id. Quote nonces are random 256-bit values, so a restart does not reuse a counter. No eligible quote abstains. `executionStatus` is `NOT_EXECUTED`.
 
 ## Limitations
 

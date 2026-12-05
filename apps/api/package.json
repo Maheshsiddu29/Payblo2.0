@@ -4,6 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "predev": "pnpm --filter @payblo/shared build",
+    "prebuild": "pnpm --filter @payblo/shared build",
+    "pretypecheck": "pnpm --filter @payblo/shared build",
+    "pretest": "pnpm --filter @payblo/shared build",
     "dev": "node --watch src/server.ts",
     "start": "node dist/server.js",
     "build": "tsc -p tsconfig.build.json",
@@ -11,7 +15,9 @@
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
-    "fastify": "5.12.8"
+    "@payblo/shared": "workspace:*",
+    "fastify": "5.12.8",
+    "viem": "2.58.10"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
