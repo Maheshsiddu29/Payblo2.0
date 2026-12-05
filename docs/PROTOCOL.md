@@ -212,7 +212,7 @@ id in the candidate set. The fresh state hash must equal the hash the
 decision was made against. A receipt that passes these checks is still
 not permission to move funds.
 
-There is no JEV client in this phase.
+The API asks TypeSafe JEV to choose among quotes that already passed eligibility. The call is advisory. It does not sign, settle, or replace customer authorization, collateral checks, or the settlement lifecycle. A model response is not an authorization. If the call is missing, late, or malformed, the deterministic winner is used only when a fresh state read still accepts it. Explicit abstention selects nothing. The client does not publish an HCS message or submit a transaction.
 
 ## Trust
 
@@ -273,7 +273,7 @@ There is no bond slashing.
 - Daily spend and slippage limits are off chain. The vault enforces the
   locked authorization, not the execution policy.
 - ENS namehash is stored and not proven.
-- No proxy, no JEV client, and no payout-provider client.
+- No proxy and no payout-provider client. JEV is advisory and is off unless `JEV_ENABLED=true`.
 - These contracts have tests, not an audit.
 
 ## Unresolved

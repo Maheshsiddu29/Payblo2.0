@@ -75,10 +75,20 @@ Eligibility rejects a bad signature, the wrong order, attempt, commitment, or as
 
 BEST_PRICE ranks by recipient paise. Hard eligibility limits still apply, and risk or latency do not change that ranking. BALANCED and CONSERVATIVE subtract a failure penalty and a latency penalty, at 1x and 4x. The failure rate is `(observed final failures + 1) * 10_000 / (observed terminal samples + 20)`. The prior is one failure in twenty samples, which is 500 bps. Pending, unknown, and synthetic rows are not samples. A settler's own quoted risk is not this rate. Equal scores break toward the lower fee, then the settler address, then the quote id. Quote nonces are random 256-bit values, so a restart does not reuse a counter. No eligible quote abstains. `executionStatus` is `NOT_EXECUTED`.
 
+## JEV
+
+JEV is an advisory Choice over quotes that already passed the deterministic checks. It cannot add a quote, change a signed amount, or authorize a payout. The request sends opaque candidate ids and decimal amounts, plus the trusted failure estimate, sample count, collateral, simulated fiat, quote age, and the customer risk preference. It does not send recipient identifiers, keys, or wallet addresses. Settlement duration is not measured yet.
+
+BEST_PRICE keeps the largest recipient amount. BALANCED allows a trusted failure rate up to 2,000 bps, and CONSERVATIVE up to 500 bps. Fee and debit limits stay in the execution policy. One eligible quote skips the model. Zero eligible quotes abstain without a call. A timeout, HTTP error, malformed body, or missing `TYPESAFE_API_KEY` uses the deterministic winner only if a fresh state read still shows that quote is safe. Explicit abstention proposes nothing. The default timeout is 2,000 milliseconds and there is no retry. `JEV_ENABLED` must be `true`. The model alias defaults to `jev-latest`; the response records the version that answered.
+
+`pnpm --filter @payblo/api smoke:jev` does not call the API unless `JEV_SMOKE=1`. One successful response does not show that JEV improves settlement.
+
+Confidence on a receipt is the model's confidence in its choice, not the chance the payout succeeds. Choice probabilities must be finite, inside 0 to 1, and sum to about 1. The receipt mode is `JEV_ASSISTED`, `DETERMINISTIC`, `ABSTAINED`, or `FALLBACK`, and `executionStatus` stays `NOT_EXECUTED`. A snapshot taken from the in-process agent is `LOCAL_SIMULATED` and cannot authorize a live transaction. Live execution needs an injected state reader. No Hedera transaction and no HCS message are sent.
+
 ## Limitations
 
 - The contracts are tested, not audited.
 - No live quotes, payroll, or USDC-to-INR payout.
-- No Hedera, Uniswap, ENS proof, or Cashfree client.
+- No Hedera, Uniswap, ENS proof, or Cashfree client. JEV does not settle a payout.
 - No deployment configuration and no broadcast.
 - Fee-on-transfer tokens are rejected. The attestor and coordinator are trusted roles.

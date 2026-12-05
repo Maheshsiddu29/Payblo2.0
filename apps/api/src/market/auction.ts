@@ -189,7 +189,7 @@ export function rankQuotes(
   eligible.sort(compareRanked);
   const selected = eligible[0] ?? null;
   const summary = selected
-    ? `Selected ${selected.offer.signed.quote.settler} with score ${selected.score.score.toString(10)} paise.`
+    ? `Selected ${selected.offer.candidateId} with score ${selected.score.score.toString(10)} paise.`
     : "No eligible quote.";
   return { eligible, rejected, selected, summary };
 }
@@ -202,9 +202,11 @@ export function rankQuotes(
  *   rank - Eligible and rejected quotes.
  *   inputStateHash - Hash of the auction inputs. The fresh hash matches it at decision time.
  *   decidedAt - Unix time in seconds supplied by the caller.
+ *   selection - Optional mode, selected id, confidence, latency, summary, and state hash.
+ *   The hash is written to both receipt fields after fresh verification. A receipt is not an authorization.
  *
  * Returns:
- *   A DecisionReceipt whose mode is DETERMINISTIC or ABSTAINED. Latency is null.
+ *   A DecisionReceipt. Abstention selects nothing. Any other mode names an eligible id.
  *
  * Errors:
  *   ProtocolError DECISION_REJECTED - If the receipt leaves the eligible set.
@@ -214,18 +216,30 @@ export function decisionFromRank(
   rank: RankResult,
   inputStateHash: Hex,
   decidedAt: bigint,
+  selection?: {
+    mode?: SelectionMode;
+    selectedCandidateId?: string | null;
+    confidenceBps?: bigint | null;
+    modelLatencyMs?: bigint | null;
+    summary?: string;
+    stateHash?: Hex;
+  },
 ): DecisionReceipt {
+  const mode = selection?.mode ?? (rank.selected ? SelectionMode.DETERMINISTIC : SelectionMode.ABSTAINED);
+  const stateHash = selection?.stateHash ?? inputStateHash;
   const receipt: DecisionReceipt = {
     decision: {
       candidates: rank.eligible.map((item) => ({ candidateId: item.offer.candidateId })),
-      selectedCandidateId: rank.selected?.offer.candidateId ?? null,
-      selectionMode: rank.selected ? SelectionMode.DETERMINISTIC : SelectionMode.ABSTAINED,
-      confidenceBps: null,
-      summary: `${order.orderId} at ${decidedAt.toString(10)}: ${rank.summary}`,
-      inputStateHash,
-      modelLatencyMs: null,
+      selectedCandidateId: mode === SelectionMode.ABSTAINED
+        ? null
+        : selection?.selectedCandidateId ?? rank.selected?.offer.candidateId ?? null,
+      selectionMode: mode,
+      confidenceBps: selection?.confidenceBps ?? null,
+      summary: `${order.orderId} at ${decidedAt.toString(10)}: ${selection?.summary ?? rank.summary}`,
+      inputStateHash: stateHash,
+      modelLatencyMs: selection?.modelLatencyMs ?? null,
     },
-    freshStateHash: inputStateHash,
+    freshStateHash: stateHash,
   };
   assertAdvisoryDecision(receipt);
   return receipt;

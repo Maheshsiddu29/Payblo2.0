@@ -12,7 +12,8 @@
     "start": "node dist/server.js",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "smoke:jev": "node src/intelligence/smoke.ts"
   },
   "dependencies": {
     "@payblo/shared": "workspace:*",

@@ -33,7 +33,7 @@ export type PolicyContext = {
  * Checks a signed quote against the order, the supplied agent snapshot, and policy.
  *
  * Inputs:
- *   order - Customer order. The raw recipient is not read.
+ *   order - Customer order in LOCKED. The raw recipient is not read.
  *   signed - Quote and signature. The caller must not trust this without this check.
  *   agentState - Local settler view. reportedFiatLiquidity is simulated paise.
  *   policy - Customer execution limits.
@@ -55,6 +55,7 @@ export async function checkQuote(
 ): Promise<Eligibility> {
   const reasons: string[] = [];
   const quote = signed.quote;
+  if (order.state !== "LOCKED") reasons.push("ORDER_NOT_LOCKED");
   if (!context.registered) reasons.push("NOT_REGISTERED");
   if (agentState.availability !== "ACTIVE") reasons.push("INACTIVE");
   if (agentState.account.toLowerCase() !== quote.settler.toLowerCase()) reasons.push("IDENTITY_MISMATCH");

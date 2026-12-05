@@ -142,6 +142,7 @@ export type QuoteOffer = {
   signed: SignedQuote;
   breakdown: FeeBreakdown;
   candidateId: string;
+  quotedAt: bigint;
 };
 
 export type QuoteSigner = (quote: Quote, domain: Eip712Domain) => Promise<Signature> | Signature;
@@ -376,6 +377,7 @@ export function createSettler(strategy: StrategyConfig, initial: AgentRuntimeSta
         signed: { quote, signature },
         breakdown,
         candidateId: hashQuote(domain, quote),
+        quotedAt: request.now,
       };
     },
     noteAssignment(principalUsdc) {
