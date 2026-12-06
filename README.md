@@ -21,7 +21,7 @@ The protocol rules live in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - Web: Next.js, TypeScript, Tailwind CSS.
 - Package manager: pnpm 11.19.
 
-PostgreSQL, the Hedera SDK, and a payout provider are not dependencies yet.
+PostgreSQL and a payout provider are not dependencies yet. The API uses `@hiero-ledger/sdk` 2.91.0 to publish HCS audit messages.
 
 ## Layout
 
@@ -95,10 +95,30 @@ The closed actions are `HOLD`, `TOP_UP_SETTLEMENT_TOKEN`, `REDUCE_EXCESS_INVENTO
 
 `decideTreasury` does not broadcast. It can attach an `ExecutionProposal` for the EX-05 adapter. `claimExecution` rechecks the quote, reserves the source-token cap, and simulates. It requires a durable ledger for that chain and token. It refuses a process-local ledger, a local snapshot, simulated balances, a test adapter, a reused action id, and a cap breach. An ambiguous broadcast keeps the reservation. A definitive failure releases it. The adapter interface is `readInventory`, `readGas`, `quoteExactInput`, `simulate`, `execute`, `readReceipt`, and `reconcile`. EX-02 and EX-05 own the live Hedera and Uniswap implementations. EX-03 owns the durable reservation. There is no bridge in this step.
 
+## HCS audit
+
+Decision and settlement receipts can be copied into one Hedera Consensus Service message. The schema is `payblo.hcs.v1`. A decision message stays `NOT_EXECUTED` and has no transaction hash. `SETTLEMENT_CONFIRMED` is produced only from execution evidence whose status is `SUCCESS` and whose hash came with that evidence. An `UNKNOWN` execution becomes `RECONCILIATION_REQUIRED`. The publisher does not invent a hash or create a topic.
+
+The message is canonical JSON. Uint256 values are decimal strings. The event id is keccak256 of the body before `eventId` is added. Keys, raw recipient data, credentials, and model reasoning are not fields. One message must fit in 1024 bytes. `HCS_TOPIC_ID` must already exist. `HEDERA_NETWORK` is `testnet` or `previewnet`.
+
+A definitive node rejection is `FAILED`. A submit that may have reached the network without a consensus sequence is `AMBIGUOUS` and is not sent again. `SUBMITTED` requires the transaction id and the sequence from the receipt. The transaction id is kept whenever the transport returned one. Publication does not run the payout again. The in-process journal is not durable. EX-03 stores the publication record. The operator account and key belong to the Hedera deployment. The smoke command reads `HEDERA_OPERATOR_ID` and `HEDERA_OPERATOR_KEY` and sends nothing when they are absent.
+
+`pnpm --filter @payblo/api smoke:hcs` does not broadcast unless `HCS_SMOKE=1`. The test message is labelled `PAYBLO_HCS_SMOKE_TEST`. No HCS message has been broadcast from this repository.
+
+## Status
+
+Implemented here, with tests: the vault and registry accounting, the off-chain auction, advisory JEV selection, ENSv2 admission checks, treasury decisions and swap proposals, and HCS audit encoding. None of these broadcast a payout.
+
+Simulated: agent snapshots used when no live reader is injected, treasury books marked `SIMULATED`, and the HCS test transport. Those paths cannot authorize live execution.
+
+Live-verified: on December 5, 2026 the ENS names were read from Ethereum Sepolia and no record was written. The same day one JEV request used synthetic candidates and did not execute a payout. The model was `jev-1.14.0`. Latency was 190 ms. Confidence was 74%. Usage was 1,130 input tokens and 44 output tokens. The baseline was `c1` and the selection was `c2`. That call does not show economic improvement.
+
+Pending: a Hedera deployment of the token, vault, and registry; an existing HCS topic and operator; ENS account bindings; a live treasury adapter; durable execution reservations; settlement receipt verification; and Cashfree sandbox payouts.
+
 ## Limitations
 
 - The contracts are tested, not audited.
 - No live quotes, payroll, or USDC-to-INR payout.
-- No Hedera, Uniswap, ENS proof, or Cashfree client. JEV does not settle a payout, and the treasury engine does not broadcast a swap.
+- No Hedera settlement client, Uniswap, or Cashfree client. JEV does not settle a payout, and the treasury engine does not broadcast a swap. The HCS adapter has not broadcast a message.
 - No deployment configuration and no broadcast.
 - Fee-on-transfer tokens are rejected. The attestor and coordinator are trusted roles.

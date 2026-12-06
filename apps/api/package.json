@@ -13,9 +13,11 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts",
-    "smoke:jev": "node src/intelligence/smoke.ts"
+    "smoke:jev": "node src/intelligence/smoke.ts",
+    "smoke:hcs": "node src/integrations/hcs.ts"
   },
   "dependencies": {
+    "@hiero-ledger/sdk": "2.91.0",
     "@payblo/shared": "workspace:*",
     "fastify": "5.12.8",
     "viem": "2.58.10"

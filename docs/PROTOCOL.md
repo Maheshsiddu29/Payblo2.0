@@ -216,6 +216,18 @@ The API asks TypeSafe JEV to choose among quotes that already passed eligibility
 
 The same client can choose a treasury action for one settler on one chain: hold, top up the settlement token, reduce excess inventory, or suspend new orders. The target balance does not include outstanding exposure. Bond, reserved collateral, customer deposits, and reported fiat are not wallet inventory. The daily cap is one chain and one source token. Settlement tokens acquired are not the source-token spend. A treasury decision is not a transaction. Live reservation requires a durable ledger for that chain and token. An ambiguous broadcast keeps the reservation. A local or simulated snapshot cannot authorize it. Hedera and Uniswap inventories are separate until a bridge exists.
 
+## HCS audit
+
+An HCS message is a copy of a decision or of execution evidence. It is not an authorization. The vault and the verifier remain the authorities for settlement.
+
+Schema `payblo.hcs.v1` allows `AUCTION_DECISION`, `TREASURY_DECISION`, `POLICY_REJECTION`, `SETTLEMENT_CONFIRMED`, `SETTLEMENT_FAILED`, and `RECONCILIATION_REQUIRED`. Decision events stay `NOT_EXECUTED` and omit the transaction hash. `SETTLEMENT_CONFIRMED` requires execution evidence whose status is `SUCCESS` and a transaction hash that arrived with that evidence. `FAILED` evidence becomes `SETTLEMENT_FAILED`. `UNKNOWN` evidence becomes `RECONCILIATION_REQUIRED` and is not a confirmation. The publisher does not invent a hash.
+
+JSON keys are sorted. Uint256 values are canonical decimal strings. The event id is keccak256 of the canonical body with `eventId` excluded. A `SUBMITTED` id is not sent again. That skip is only as durable as the journal EX-03 stores. This process does not implement that store.
+
+A node rejection is `FAILED`. A submit that returned a transaction id without a consensus sequence is `AMBIGUOUS`. `AMBIGUOUS` is not resubmitted. `SUBMITTED` requires both the transaction id and the sequence from the consensus receipt. The transaction id is retained whenever the transport provided one. A failed or ambiguous publication does not change the financial result and does not run the payout again.
+
+The operator key can submit any bytes the topic accepts. Consensus orders those bytes. It does not check them against the vault. Messages are limited to 1024 bytes. The topic is `HCS_TOPIC_ID`. This code does not create one. `HEDERA_NETWORK` is `testnet` or `previewnet`. Mainnet is rejected. The smoke path reads `HEDERA_OPERATOR_ID` and `HEDERA_OPERATOR_KEY` and does not send when either is missing. No HCS message has been broadcast from this repository.
+
 ## Trust
 
 - The vault's token is trusted to report its own decimals and to transfer
@@ -281,6 +293,7 @@ There is no bond slashing.
   locked authorization, not the execution policy.
 - ENS namehash is stored and not proven.
 - No proxy and no payout-provider client. JEV is advisory and is off unless `JEV_ENABLED=true`. The treasury engine does not broadcast a swap.
+- HCS stores an audit copy. A publication failure does not settle or unsettle an order. The in-process journal is not exactly-once. EX-03 owns durable publication.
 - These contracts have tests, not an audit.
 
 ## Unresolved
