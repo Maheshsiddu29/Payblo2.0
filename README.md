@@ -28,7 +28,7 @@ PostgreSQL and a payout provider are not dependencies yet. The API uses `@hiero-
 ```
 contracts/          Vault, settler registry, EIP-712 digests, and Foundry tests.
 apps/api/           Fastify API. GET /healthz.
-apps/web/           Next.js landing page.
+apps/web/           Next.js payment page.
 packages/shared/    Protocol types, accounting, lifecycle, and digests.
 docs/PROTOCOL.md    Settlement rules.
 ```
@@ -104,6 +104,38 @@ The message is canonical JSON. Uint256 values are decimal strings. The event id 
 A definitive node rejection is `FAILED`. A submit that may have reached the network without a consensus sequence is `AMBIGUOUS` and is not sent again. `SUBMITTED` requires the transaction id and the sequence from the receipt. The transaction id is kept whenever the transport returned one. Publication does not run the payout again. The in-process journal is not durable. EX-03 stores the publication record. The operator account and key belong to the Hedera deployment. The smoke command reads `HEDERA_OPERATOR_ID` and `HEDERA_OPERATOR_KEY` and sends nothing when they are absent.
 
 `pnpm --filter @payblo/api smoke:hcs` does not broadcast unless `HCS_SMOKE=1`. The test message is labelled `PAYBLO_HCS_SMOKE_TEST`. No HCS message has been broadcast from this repository.
+
+## Payment assistant
+
+The payment page reads a typed or spoken instruction and shows a draft. Voice mode is opt-in. "Hey Payblo" and "Hey Pablo" are wake phrases, and the browser's speech service does the recognition. Payblo does not store the audio and does not claim a local speech model. A spoken "confirm" is matched literally, only after the preview has been shown and spoken, and it is not a wallet signature. Dollars are not treated as USDC. The draft is not a signature. Authorization, when the review is complete, is `POST /intents` on the execution API. This page does not add another settlement route, and it does not start the payout worker.
+
+The compiler is adapted from Mandate (`https://github.com/Maheshsiddu29/Mandate`, Apache License 2.0, Copyright 2026 Mandate contributors). The reused files and the commits they were taken from:
+
+| Mandate path | Commit |
+| --- | --- |
+| `packages/live-agents/src/authoring/prompt-to-draft.ts` | `29d875b` |
+| `packages/live-agents/src/authoring/money-language.ts` | `29d875b` |
+| `packages/live-agents/src/authoring/compiler.ts` | `29d875b` |
+| `packages/live-agents/src/authoring/draft-validator.ts` | `13adbb8` |
+| `packages/live-agents/src/authoring/draft-types.ts` | `6fe811e` |
+| `packages/live-agents/src/runtime/strict-json.ts` | `9e2605f` |
+| `packages/live-agents/src/runtime/provider.ts` | `e6cafe5` |
+| `packages/live-agents/test/prompt-to-draft.test.ts` | `6fe811e` |
+| `packages/live-agents/test/c2-prompt-corpus.test.ts` | `29d875b` |
+| `apps/web/components/react-bits/prompt-bar.tsx` | `80da946` |
+| `apps/web/components/react-bits/prompt-bar.css` | `80da946` |
+| `apps/web/components/demo/live/stage-compose.tsx` | `64d6646` |
+| `apps/web/components/demo/live/room-chat.tsx` | `e29d0d1` |
+
+Payblo keeps the closed JSON check, integer money words, explicit-amount precedence, and the prompt field. It does not copy Mandate's portfolio mandate, catalog, or room negotiation. The prompt icon does not animate, because that animation depended on the `motion` package.
+
+Customer risk preference stays `CONSERVATIVE`, `BALANCED`, or `AGGRESSIVE` on both this intelligence checkout and the execution branch. "Best rate" is stored as `AGGRESSIVE`. The auction already maps that to its best-price score. `BEST_PRICE` is not a new preference value. The page defaults to Balanced.
+
+Contacts are kept in the browser tab. The UPI is not sent to a model. This checkout does not have the execution API's encrypted recipient store wired to a contact book, so contacts are not durable. `POST /intents` on the execution branch still seals the recipient when that API is the one receiving the authorization.
+
+There is no trusted exchange rate or fee quote on this page. The review says so and does not fill one in. A configured `NEXT_PUBLIC_SETTLEMENT_ASSET` is required before authorization, and this repository does not invent that address. Speech recognition uses the same compiler and cannot authorize a payment. The activity list stays empty until a caller supplies a real quote, ENS result, JEV decision, settler, payout status, settlement hash, or HCS result.
+
+Autonomous payout execution stays off. The duplicate-lock and worker-fencing issues in EX-03 are unresolved.
 
 ## Status
 
