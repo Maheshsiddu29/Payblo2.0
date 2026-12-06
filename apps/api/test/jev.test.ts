@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createLockedOrder, type Address, type Bytes32, type Eip712Domain, type ExecutionPolicy, type Order, type Quote } from "@payblo/shared";
 import { privateKeyToAccount } from "viem/accounts";
 import { keccak256, toBytes } from "viem";
-import { ALPHA, BETA, agentState, createSettler, type QuoteRequest, type SettlerAgent } from "../src/agents/settler.ts";
+import { ALPHA, BETA, agentState, createSettler, settlerNamehash, type QuoteRequest, type SettlerAgent } from "../src/agents/settler.ts";
 import { assertLiveState, runAuction, type TrustedSnapshot } from "../src/agents/coordinator.ts";
 import { loadJevConfig, type JevConfig, type JevTransport } from "../src/intelligence/jev.ts";
 
@@ -96,7 +96,7 @@ function fixture(preference: Order["intent"]["riskPreference"] = "BALANCED", bet
   const betaAccount = privateKeyToAccount(KEYS.beta);
   const alpha = createSettler(ALPHA, agentState({
     agentId: keccak256(toBytes("ALPHA")) as Bytes32,
-    ensNamehash: keccak256(toBytes("alpha.eth")) as Bytes32,
+    ensNamehash: settlerNamehash(ALPHA.ensName),
     account: alphaAccount.address,
     totalBond: 200_000_000n,
     reservedBond: 0n,
@@ -108,7 +108,7 @@ function fixture(preference: Order["intent"]["riskPreference"] = "BALANCED", bet
   }));
   const beta = createSettler(BETA, agentState({
     agentId: keccak256(toBytes("BETA")) as Bytes32,
-    ensNamehash: keccak256(toBytes("beta.eth")) as Bytes32,
+    ensNamehash: settlerNamehash(BETA.ensName),
     account: betaAccount.address,
     totalBond: 200_000_000n,
     reservedBond: 0n,

@@ -16,6 +16,7 @@ import {
   GAMMA,
   agentState,
   calculateFee,
+  settlerNamehash,
   createSettler,
   inrForPrincipal,
   MarketError,
@@ -149,7 +150,7 @@ function fixture(): { order: Order; request: QuoteRequest; policy: ExecutionPoli
 function makeAgent(strategy: StrategyConfig, account: Address, reservedBond = 0n): SettlerAgent {
   return createSettler(strategy, agentState({
     agentId: keccak256(toBytes(strategy.id)) as Bytes32,
-    ensNamehash: keccak256(toBytes(`${strategy.id}.eth`)) as Bytes32,
+    ensNamehash: settlerNamehash(strategy.ensName),
     account,
     totalBond: 200_000_000n,
     reservedBond,
@@ -519,7 +520,7 @@ async function coordinatorSurvivesAFailedAgent(): Promise<void> {
 function baseState(strategy: StrategyConfig, reservedBond: bigint): AgentRuntimeState {
   return agentState({
     agentId: keccak256(toBytes(strategy.id)) as Bytes32,
-    ensNamehash: keccak256(toBytes(`${strategy.id}.eth`)) as Bytes32,
+    ensNamehash: settlerNamehash(strategy.ensName),
     account: "0x0000000000000000000000000000000000000001",
     totalBond: 200_000_000n,
     reservedBond,

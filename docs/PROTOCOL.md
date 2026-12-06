@@ -223,8 +223,13 @@ The API asks TypeSafe JEV to choose among quotes that already passed eligibility
   not.
 - Quote signatures must recover the settler. Attestation signatures must
   recover the verifier. Phase 1 checks digest bytes, not recovery.
-- ENS names are stored for discovery. Registration does not prove control
-  of the name.
+- ENS names are stored for discovery. The settler names are
+  `alpha.payblo.eth`, `beta.payblo.eth`, and `gamma.payblo.eth`. The stored
+  value is the ENS namehash. Registration does not prove control of the name,
+  and this API does not resolve the name before a quote is accepted.
+  Live account binding remains blocked until the Hedera deployment supplies
+  the registry address and the settlement accounts. Text records cannot
+  change a fee, a debit, or an execution policy.
 - Simulated fiat liquidity can be wrong. Bond and exposure cannot be
   replaced by it.
 

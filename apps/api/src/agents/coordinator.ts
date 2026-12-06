@@ -1,6 +1,9 @@
 import { keccak256, toBytes, type Hex } from "viem";
-import { SelectionMode, type Eip712Domain, type ExecutionPolicy, type Order } from "@payblo/shared";
+import { SelectionMode, type Bytes32, type Eip712Domain, type ExecutionPolicy, type Order } from "@payblo/shared";
 import {
+  ALPHA,
+  BETA,
+  GAMMA,
   type AgentRuntimeState,
   type FxRate,
   type QuoteOffer,
@@ -19,6 +22,7 @@ import {
   type RiskProfile,
 } from "../market/auction.ts";
 import { checkQuote, type PolicyContext } from "../market/policy.ts";
+import { resolveIdentity, type EthCall, type RegistrySnapshot } from "./identity.ts";
 import {
   ABSTAIN,
   askJev,
@@ -71,6 +75,7 @@ export type AuctionDecision = {
   decidedAt: bigint;
   summary: string;
   executionStatus: "NOT_EXECUTED";
+  liveAdmission: "UNVERIFIED" | "VERIFIED" | "SIMULATED" | "REJECTED";
 };
 
 export type AuctionInput = {
@@ -87,6 +92,7 @@ export type AuctionInput = {
   consumedNonces?: ReadonlySet<string>;
   jev?: { config: JevConfig; transport?: JevTransport };
   readState?: () => Promise<TrustedSnapshot> | TrustedSnapshot;
+  identity?: { call: EthCall; readRegistry: () => Promise<RegistrySnapshot> };
 };
 
 /**
@@ -127,12 +133,31 @@ export async function runAuction(input: AuctionInput): Promise<AuctionDecision> 
     const estimate = estimateFailureBps(input.reliability?.get(agent.state.account.toLowerCase()) ?? []);
     return { offer: sealOffer(offer), agent, latencyMs, estimate };
   });
-  const checks = await Promise.all(prepared.map(async (item) => ({
-    offer: item.offer,
-    latencyMs: item.latencyMs,
-    trustedFailureBps: item.estimate.failureBps,
-    eligibility: await checkQuote(input.order, item.offer.signed, item.agent.state, input.policy, input.request.now, contextFor(input, item.agent.state)),
-  })));
+  const registry = input.identity ? await input.identity.readRegistry() : null;
+  const checks = await Promise.all(prepared.map(async (item) => {
+    const identityReasons = input.identity
+      ? (await resolveIdentity(strategyName(item.agent), input.identity.call, input.request.now)).reasons
+      : [];
+    const membership = registry?.agents.get(item.agent.state.account.toLowerCase());
+    const membershipReasons = registry
+      ? membershipReasonsFor(item, membership, registry.source)
+      : [];
+    const eligibility = await checkQuote(
+      input.order,
+      item.offer.signed,
+      item.agent.state,
+      input.policy,
+      input.request.now,
+      contextFor(input, item.agent.state, membership ? { registered: true, ensNamehash: membership.ensNamehash } : registry ? { registered: false, ensNamehash: item.agent.state.ensNamehash } : undefined),
+    );
+    const reasons = [...eligibility.reasons, ...identityReasons, ...membershipReasons];
+    return {
+      offer: item.offer,
+      latencyMs: item.latencyMs,
+      trustedFailureBps: item.estimate.failureBps,
+      eligibility: { eligible: eligibility.eligible && reasons.length === eligibility.reasons.length, reasons: [...new Set(reasons)] },
+    };
+  }));
   const ranked = rankQuotes(checks, profile, input.latencyPaisePerMs);
   const rank = { ...ranked, rejected: [...rejected, ...ranked.rejected] };
   const inputStateHash = hashAuctionInputs(input);
@@ -140,7 +165,17 @@ export async function runAuction(input: AuctionInput): Promise<AuctionDecision> 
   const modelState = input.jev
     ? buildModelRequest(input.jev.config.model, input.order.intent.riskPreference, closed)
     : buildModelRequest("local", input.order.intent.riskPreference, closed);
-  return advise(input, profile, rank, inputStateHash, modelState.candidateSetHash, closed, modelState.body, prepared);
+  const decision = await advise(input, profile, rank, inputStateHash, modelState.candidateSetHash, closed, modelState.body, prepared);
+  const selected = decision.selectedCandidateId;
+  const selectedOk = selected !== null && rank.eligible.some((item) => item.offer.candidateId === selected);
+  const liveAdmission = !input.identity
+    ? "UNVERIFIED"
+    : !selectedOk
+      ? "REJECTED"
+      : registry?.source === "INJECTED"
+        ? "VERIFIED"
+        : "SIMULATED";
+  return { ...decision, liveAdmission };
 }
 
 type PreparedOffer = {
@@ -463,6 +498,7 @@ function pack(
     decidedAt: input.request.now,
     summary: outcome.summary,
     executionStatus: "NOT_EXECUTED",
+    liveAdmission: "UNVERIFIED",
   };
 }
 
@@ -588,15 +624,80 @@ async function requestQuote(agent: SettlerAgent, input: AuctionInput): Promise<{
  *
  * Errors: None.
  */
-function contextFor(input: AuctionInput, state: AgentRuntimeState): PolicyContext {
+function contextFor(
+  input: AuctionInput,
+  state: AgentRuntimeState,
+  registry?: { registered: boolean; ensNamehash: Bytes32 },
+): PolicyContext {
   return {
     domain: input.domain,
     fx: input.request.fx,
     spentTodayUsdc: 0n,
     consumedNonces: input.consumedNonces ?? new Set(),
-    registered: true,
-    ensNamehash: state.ensNamehash,
+    registered: registry ? registry.registered : true,
+    ensNamehash: registry?.ensNamehash ?? state.ensNamehash,
   };
+}
+
+/**
+ * Rejects live execution that has not passed an injected registry and ENS binding.
+ *
+ * Inputs:
+ *   admission - UNVERIFIED, VERIFIED, SIMULATED, or REJECTED.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   MarketError LOCAL_SIMULATED - Unless admission is VERIFIED.
+ */
+export function assertLiveAdmission(admission: AuctionDecision["liveAdmission"]): void {
+  if (admission !== "VERIFIED") {
+    throw new MarketError("LOCAL_SIMULATED", "Live execution requires a verified ENS binding and an injected registry");
+  }
+}
+
+/**
+ * Reads the strategy ENS name stored for an agent.
+ *
+ * Inputs:
+ *   agent - Settler whose strategy id selects the registered name.
+ *
+ * Returns:
+ *   alpha.payblo.eth, beta.payblo.eth, or gamma.payblo.eth.
+ *
+ * Errors: None.
+ */
+function strategyName(agent: SettlerAgent): string {
+  if (agent.state.strategyId === "BETA") return BETA.ensName;
+  if (agent.state.strategyId === "GAMMA") return GAMMA.ensName;
+  return ALPHA.ensName;
+}
+
+/**
+ * Checks injected registry membership without treating a simulation as live proof.
+ *
+ * Inputs:
+ *   item - Prepared quote.
+ *   membership - Registry row for the settler account, if any.
+ *   source - INJECTED or SIMULATED. Both can reject a quote. Only INJECTED can authorize later.
+ *
+ * Returns:
+ *   Reason codes for a missing, inactive, or under-collateralized registry row.
+ *
+ * Errors: None.
+ */
+function membershipReasonsFor(
+  item: PreparedOffer,
+  membership: { active: boolean; ensNamehash: Bytes32; availableBond: bigint } | undefined,
+  source: RegistrySnapshot["source"],
+): string[] {
+  void source;
+  if (!membership) return ["NOT_REGISTERED"];
+  const reasons: string[] = [];
+  if (!membership.active) reasons.push("REGISTRY_INACTIVE");
+  if (membership.ensNamehash.toLowerCase() !== item.agent.state.ensNamehash.toLowerCase()) reasons.push("IDENTITY_MISMATCH");
+  if (item.offer.signed.quote.principalUsdc > membership.availableBond) reasons.push("INSUFFICIENT_COLLATERAL");
+  return reasons;
 }
 
 /**

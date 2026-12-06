@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { namehash } from "viem";
 import {
   addAmounts,
   assertUint256,
@@ -33,6 +34,7 @@ export type StrategyId = "ALPHA" | "BETA" | "GAMMA";
 
 export type StrategyConfig = {
   id: StrategyId;
+  ensName: string;
   baseFeeBps: bigint;
   liquidityPremiumBps: bigint;
   riskFeeMultiplierBps: bigint;
@@ -49,6 +51,7 @@ export type StrategyConfig = {
 
 export const ALPHA: StrategyConfig = {
   id: "ALPHA",
+  ensName: "alpha.payblo.eth",
   baseFeeBps: 10n,
   liquidityPremiumBps: 5n,
   riskFeeMultiplierBps: 1_000n,
@@ -65,6 +68,7 @@ export const ALPHA: StrategyConfig = {
 
 export const BETA: StrategyConfig = {
   id: "BETA",
+  ensName: "beta.payblo.eth",
   baseFeeBps: 100n,
   liquidityPremiumBps: 40n,
   riskFeeMultiplierBps: 1_000n,
@@ -81,6 +85,7 @@ export const BETA: StrategyConfig = {
 
 export const GAMMA: StrategyConfig = {
   id: "GAMMA",
+  ensName: "gamma.payblo.eth",
   baseFeeBps: 30n,
   liquidityPremiumBps: 10n,
   riskFeeMultiplierBps: 1_000n,
@@ -154,6 +159,21 @@ export type SettlerAgent = {
   noteAssignment(principalUsdc: bigint): void;
   applyOutcome(outcome: PayoutOutcome): void;
 };
+
+/**
+ * Computes the ENS namehash for a settler name under payblo.eth.
+ *
+ * Inputs:
+ *   ensName - A normalized ENS name, such as alpha.payblo.eth.
+ *
+ * Returns:
+ *   The 32-byte ENS namehash. This is not keccak256 of the display string.
+ *
+ * Errors: None. viem rejects a name that cannot be normalized.
+ */
+export function settlerNamehash(ensName: string): Bytes32 {
+  return namehash(ensName);
+}
 
 /**
  * Rejects a market input that cannot be priced.
