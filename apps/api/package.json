@@ -4,13 +4,20 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "predev": "pnpm --filter @payblo/shared build",
+    "prebuild": "pnpm --filter @payblo/shared build",
+    "pretypecheck": "pnpm --filter @payblo/shared build",
+    "pretest": "pnpm --filter @payblo/shared build",
     "dev": "node --watch src/server.ts",
     "start": "node dist/server.js",
     "build": "tsc -p tsconfig.build.json && rm -rf dist/migrations && mkdir -p dist/migrations && cp src/migrations/*.sql dist/migrations/",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "smoke:jev": "node src/intelligence/smoke.ts",
+    "smoke:hcs": "node src/integrations/hcs.ts"
   },
   "dependencies": {
+    "@hiero-ledger/sdk": "2.91.0",
     "@payblo/shared": "workspace:*",
     "fastify": "5.12.8",
     "pg": "8.23.1",

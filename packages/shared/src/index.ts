@@ -87,6 +87,72 @@ export type {
 
 export { ProtocolCode, ProtocolError } from "./errors.ts";
 
+export {
+  ExecutionEventKind,
+  IssueKind,
+  beginAuthorization,
+  compilePaymentDraft,
+  compileWithModel,
+  draftFromVoice,
+  ensEvent,
+  finishAuthorization,
+  formatRupees,
+  formatScaled,
+  formatUsdc,
+  hcsEvent,
+  jevEvent,
+  parseModelDraft,
+  payoutEvent,
+  postReviewedIntent,
+  publicContacts,
+  publicIntentSummary,
+  quoteEvent,
+  redactForModel,
+  resolveContact,
+  reviewPayment,
+  settlerEvent,
+  settlementEvent,
+  prepareUtterance,
+  toIntentRequest,
+} from "./payment-draft.ts";
+export type { SpeechPrep } from "./payment-draft.ts";
+
+export {
+  CONFIRM_WINDOW_SECONDS,
+  HIGH_VALUE_USDC,
+  LIVE_PAYOUT_ENABLED,
+  VOICE_SILENCE_MS,
+  VoiceState,
+  bindWallet,
+  createVoiceSession,
+  maskDestination,
+  paymentSummary,
+  previewHash,
+  reduceVoice,
+} from "./payment-voice.ts";
+export type { VoiceEvent, VoiceSession, VoiceState as PaymentVoiceState } from "./payment-voice.ts";
+export type {
+  CompileInput,
+  CompileResult,
+  DraftIssue,
+  DraftModel,
+  ExecutionEvent,
+  ExecutionEventKind as PaymentEventKind,
+  FieldSource,
+  FormInput,
+  IntentSubmission,
+  IssueKind as PaymentIssueKind,
+  LastPayment,
+  ModelStatus,
+  PaymentDraft,
+  PaymentReview,
+  PublicContact,
+  SessionContact,
+  SubmitLock,
+  TrustedFee,
+  TrustedFx,
+} from "./payment-draft.ts";
+
 export { SelectionMode, assertAdvisoryDecision } from "./decision.ts";
 export type { AgentDecision, CandidateAction, DecisionReceipt } from "./decision.ts";
 

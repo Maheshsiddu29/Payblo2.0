@@ -218,7 +218,21 @@ id in the candidate set. The fresh state hash must equal the hash the
 decision was made against. A receipt that passes these checks is still
 not permission to move funds.
 
-There is no JEV client in this phase.
+The API asks TypeSafe JEV to choose among quotes that already passed eligibility. The call is advisory. It does not sign, settle, or replace customer authorization, collateral checks, or the settlement lifecycle. A model response is not an authorization. If the call is missing, late, or malformed, the deterministic winner is used only when a fresh state read still accepts it. Explicit abstention selects nothing. The client does not publish an HCS message or submit a transaction.
+
+The same client can choose a treasury action for one settler on one chain: hold, top up the settlement token, reduce excess inventory, or suspend new orders. The target balance does not include outstanding exposure. Bond, reserved collateral, customer deposits, and reported fiat are not wallet inventory. The daily cap is one chain and one source token. Settlement tokens acquired are not the source-token spend. A treasury decision is not a transaction. Live reservation requires a durable ledger for that chain and token. An ambiguous broadcast keeps the reservation. A local or simulated snapshot cannot authorize it. Hedera and Uniswap inventories are separate until a bridge exists.
+
+## HCS audit
+
+An HCS message is a copy of a decision or of execution evidence. It is not an authorization. The vault and the verifier remain the authorities for settlement.
+
+Schema `payblo.hcs.v1` allows `AUCTION_DECISION`, `TREASURY_DECISION`, `POLICY_REJECTION`, `SETTLEMENT_CONFIRMED`, `SETTLEMENT_FAILED`, and `RECONCILIATION_REQUIRED`. Decision events stay `NOT_EXECUTED` and omit the transaction hash. `SETTLEMENT_CONFIRMED` requires execution evidence whose status is `SUCCESS` and a transaction hash that arrived with that evidence. `FAILED` evidence becomes `SETTLEMENT_FAILED`. `UNKNOWN` evidence becomes `RECONCILIATION_REQUIRED` and is not a confirmation. The publisher does not invent a hash.
+
+JSON keys are sorted. Uint256 values are canonical decimal strings. The event id is keccak256 of the canonical body with `eventId` excluded. A `SUBMITTED` id is not sent again. That skip is only as durable as the journal EX-03 stores. This process does not implement that store.
+
+A node rejection is `FAILED`. A submit that returned a transaction id without a consensus sequence is `AMBIGUOUS`. `AMBIGUOUS` is not resubmitted. `SUBMITTED` requires both the transaction id and the sequence from the consensus receipt. The transaction id is retained whenever the transport provided one. A failed or ambiguous publication does not change the financial result and does not run the payout again.
+
+The operator key can submit any bytes the topic accepts. Consensus orders those bytes. It does not check them against the vault. Messages are limited to 1024 bytes. The topic is `HCS_TOPIC_ID`. This code does not create one. `HEDERA_NETWORK` is `testnet` or `previewnet`. Mainnet is rejected. The smoke path reads `HEDERA_OPERATOR_ID` and `HEDERA_OPERATOR_KEY` and does not send when either is missing. No HCS message has been broadcast from this repository.
 
 ## Trust
 
@@ -229,8 +243,13 @@ There is no JEV client in this phase.
   not.
 - Quote signatures must recover the settler. Attestation signatures must
   recover the verifier. Phase 1 checks digest bytes, not recovery.
-- ENS names are stored for discovery. Registration does not prove control
-  of the name.
+- ENS names are stored for discovery. The settler names are
+  `alpha.payblo.eth`, `beta.payblo.eth`, and `gamma.payblo.eth`. The stored
+  value is the ENS namehash. Registration does not prove control of the name,
+  and this API does not resolve the name before a quote is accepted.
+  Live account binding remains blocked until the Hedera deployment supplies
+  the registry address and the settlement accounts. Text records cannot
+  change a fee, a debit, or an execution policy.
 - Simulated fiat liquidity can be wrong. Bond and exposure cannot be
   replaced by it.
 
@@ -279,7 +298,8 @@ There is no bond slashing.
 - Daily spend and slippage limits are off chain. The vault enforces the
   locked authorization, not the execution policy.
 - ENS namehash is stored and not proven.
-- No proxy, no JEV client, and no payout-provider client.
+- No proxy and no payout-provider client. JEV is advisory and is off unless `JEV_ENABLED=true`. The treasury engine does not broadcast a swap.
+- HCS stores an audit copy. A publication failure does not settle or unsettle an order. The in-process journal is not exactly-once. EX-03 owns durable publication.
 - These contracts have tests, not an audit.
 
 ## Unresolved

@@ -1,0 +1,102 @@
+/* Adapted from Mandate apps/web/components/react-bits/prompt-bar.css
+   (80da946). The glyph morph needed motion, which Payblo does not use. */
+
+.payblo-prompt {
+  --pb-radius: 22px;
+  --pb-bg: #fbfafc;
+  --pb-border: rgba(23, 20, 31, 0.12);
+  --pb-ink: #17141f;
+  --pb-muted: #6f6a7b;
+  --pb-send: #e9e7f0;
+  --pb-send-ink: #a5a1b2;
+  --pb-armed: #6366f1;
+  --pb-armed-ink: #ffffff;
+  width: 100%;
+  color: var(--pb-ink);
+}
+
+.payblo-prompt__field {
+  display: flex;
+  flex-direction: column;
+  min-height: 132px;
+  padding: 1rem 1rem 0.8rem 1.15rem;
+  border: 1px solid var(--pb-border);
+  border-radius: var(--pb-radius);
+  background: var(--pb-bg);
+  box-shadow: 0 1px 2px rgba(6, 4, 12, 0.08);
+  cursor: text;
+}
+
+.payblo-prompt__field:focus-within {
+  border-color: #6366f1;
+  box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.2);
+}
+
+.payblo-prompt__label--hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.payblo-prompt__input {
+  width: 100%;
+  min-height: 48px;
+  margin: 0.35rem 0 0.9rem;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: var(--pb-ink);
+  font: inherit;
+  font-size: 1.02rem;
+  line-height: 1.5;
+}
+
+.payblo-prompt__input::placeholder { color: var(--pb-muted); }
+.payblo-prompt__input:disabled { opacity: 0.6; }
+
+.payblo-prompt__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: auto;
+  color: var(--pb-muted);
+  font-size: 0.76rem;
+}
+
+.payblo-prompt__send {
+  display: inline-grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--pb-send);
+  color: var(--pb-send-ink);
+  cursor: pointer;
+}
+
+.payblo-prompt__send[data-armed] {
+  background: var(--pb-armed);
+  color: var(--pb-armed-ink);
+}
+
+.payblo-prompt__send:disabled { cursor: default; }
+.payblo-prompt__send:focus-visible { outline: 2px solid var(--pb-armed); outline-offset: 3px; }
+.payblo-prompt__glyph { display: block; width: 17px; height: 17px; }
+
+@media (pointer: coarse) {
+  .payblo-prompt__input { font-size: 16px; }
+  .payblo-prompt__send { width: 44px; height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .payblo-prompt__field { transition: none; }
+}
