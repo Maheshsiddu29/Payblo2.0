@@ -37,7 +37,7 @@ import {
  * compiled contract.
  */
 
-/** ABI for SettlementVault.getOrder. */
+/** ABI for SettlementVault order and immutable settlement-token reads. */
 export const VAULT_READ_ABI = [
   {
     type: "function",
@@ -64,6 +64,13 @@ export const VAULT_READ_ABI = [
         ],
       },
     ],
+  },
+  {
+    type: "function",
+    name: "settlementToken",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
   },
 ] as const;
 
@@ -300,6 +307,49 @@ export async function readOrder(
     quoteExpiry: order.quoteExpiry,
     failureVerified: order.failureVerified,
   };
+}
+
+/**
+ * Reads the actual immutable settlement token from the configured vault.
+ * Inputs:
+ *   client - Verified chain client.
+ *   vaultAddress - Deployed vault address.
+ * Returns:
+ *   Normalized settlement token address.
+ * Errors:
+ *   ProtocolError INVALID_ADDRESS - Malformed address.
+ *   Error - Failed RPC or contract read.
+ */
+export async function readSettlementToken(
+  client: PublicClient,
+  vaultAddress: Address,
+): Promise<Address> {
+  return parseAddress(await client.readContract({
+    address: parseAddress(vaultAddress),
+    abi: VAULT_READ_ABI,
+    functionName: "settlementToken",
+  }));
+}
+
+/**
+ * Refuses to use a vault whose immutable token differs from configuration.
+ * Inputs:
+ *   client - Verified chain client.
+ *   vaultAddress - Deployed vault address.
+ *   expectedToken - Configured settlement asset.
+ * Returns: nothing.
+ * Errors:
+ *   ProtocolError INVALID_POLICY - Token mismatch.
+ *   Error - Failed RPC or contract read.
+ */
+export async function assertSettlementToken(
+  client: PublicClient,
+  vaultAddress: Address,
+  expectedToken: Address,
+): Promise<void> {
+  if (await readSettlementToken(client, vaultAddress) !== parseAddress(expectedToken)) {
+    throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Vault settlement token does not match configuration");
+  }
 }
 
 /** One settler's bond, read from the registry. Not a vault balance. */

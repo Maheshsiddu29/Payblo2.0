@@ -3,6 +3,7 @@ import { type ApiDeps, buildApp } from "./app.ts";
 import { loadChainConfig, loadConfig, loadPersistenceConfig } from "./config.ts";
 import { createPool, runMigrations } from "./db.ts";
 import { createVerifiedClient } from "./dex/client.ts";
+import { assertSettlementToken } from "./chain/vault.ts";
 import {
   type ChainDeps,
   OBSERVE_INTERVAL_MS,
@@ -32,6 +33,7 @@ async function openChain(): Promise<ChainDeps | null> {
   const config = loadChainConfig();
   if (config === null) return null;
   const client = await createVerifiedClient(config.rpcUrl, config.chainId);
+  await assertSettlementToken(client, config.vaultAddress, config.settlementToken);
   return { client, config };
 }
 

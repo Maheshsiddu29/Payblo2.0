@@ -1,4 +1,4 @@
-import { decodeEventLog } from "viem";
+import { decodeEventLog, toEventSelector } from "viem";
 import type { Log } from "viem";
 import {
   type Address,
@@ -140,6 +140,9 @@ export type DecodedIntentConsumed = {
  *   signature but its fields do not decode to the expected types.
  */
 export function decodeIntentConsumedLog(log: Log): DecodedIntentConsumed | null {
+  if (log.topics[0]?.toLowerCase() !== toEventSelector(INTENT_EVENTS_ABI[0]).toLowerCase()) {
+    return null;
+  }
   let decoded: { eventName: string; args: Record<string, unknown> };
   try {
     decoded = decodeEventLog({
@@ -148,7 +151,7 @@ export function decodeIntentConsumedLog(log: Log): DecodedIntentConsumed | null 
       topics: log.topics,
     }) as { eventName: string; args: Record<string, unknown> };
   } catch {
-    return null;
+    throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Malformed IntentConsumed event");
   }
   return {
     intentId: parseBytes32(expectString(decoded.args.intentId, "IntentConsumed", "intentId")),
@@ -327,6 +330,10 @@ const EVENT_EFFECTS: Readonly<
  *   it decodes to fields that are not the expected types.
  */
 export function decodeVaultLog(log: Log): DecodedVaultEvent | null {
+  const selector = log.topics[0]?.toLowerCase();
+  if (!VAULT_EVENTS_ABI.some((event) => toEventSelector(event).toLowerCase() === selector)) {
+    return null;
+  }
   let decoded: { eventName: string; args: Record<string, unknown> };
   try {
     decoded = decodeEventLog({
@@ -335,9 +342,7 @@ export function decodeVaultLog(log: Log): DecodedVaultEvent | null {
       topics: log.topics,
     }) as { eventName: string; args: Record<string, unknown> };
   } catch {
-    // Not one of our events, or an event we do not list. Either way there is
-    // nothing to apply, and guessing is worse than ignoring.
-    return null;
+    throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Malformed known vault event");
   }
 
   const effect = EVENT_EFFECTS[decoded.eventName];

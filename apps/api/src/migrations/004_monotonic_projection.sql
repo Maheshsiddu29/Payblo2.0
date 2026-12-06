@@ -5,21 +5,24 @@
 -- applyChainObservation always overwrote the projection with whatever
 -- observation it was given, in whatever order it arrived. orders now carries
 -- a high-water mark of the last applied log's position, so an update only
--- ever moves forward, including across a reorg that replays an older log
--- after a newer one was already applied.
+-- ever moves forward during normal scanning and replay. A historical chain
+-- reorganization still requires separate reconciliation.
 --
--- chain_receipts and the cursor are a pure projection of chain history, not a
--- ledger of financial facts; the chain itself is authoritative (see the
--- header of 001_init.sql). They are reset here so the observer rescans from
--- its configured start block and backfills the attempts rows this
--- projection never used to write.
+-- Old projections used heuristic intent links. They cannot be made trusted
+-- by clearing receipts and replaying over the old order rows. This pre-deploy
+-- migration refuses a populated projection instead of deleting financial history.
+LOCK TABLE orders, chain_receipts IN ACCESS EXCLUSIVE MODE;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM orders) OR EXISTS (SELECT 1 FROM chain_receipts) THEN
+    RAISE EXCEPTION 'Migration 004 requires a fresh pre-deployment projection; existing orders require verified reconciliation';
+  END IF;
+END $$;
 
 ALTER TABLE chain_receipts
   ADD COLUMN block_number uint256,
   ADD COLUMN block_hash   bytes32_hex,
   ADD COLUMN tx_index     INTEGER;
-
-TRUNCATE TABLE chain_receipts;
 
 ALTER TABLE chain_receipts
   ALTER COLUMN block_number SET NOT NULL,

@@ -252,6 +252,8 @@ export type ChainConfig = {
   rpcUrl: string;
   chainId: bigint;
   vaultAddress: Address;
+  /** Immutable token the deployed vault must use. */
+  settlementToken: Address;
   /** Block the vault was deployed in. The observer starts here. */
   startBlock: bigint;
   /**
@@ -316,5 +318,14 @@ export function loadChainConfig(env: NodeJS.ProcessEnv = process.env): ChainConf
     confirmations = BigInt(confirmationsText);
   }
 
-  return { rpcUrl, chainId, vaultAddress, startBlock, confirmations };
+  let settlementToken: Address;
+  try {
+    settlementToken = parseAddress((env.SETTLEMENT_TOKEN ?? "").trim());
+  } catch {
+    throw new Error("SETTLEMENT_TOKEN must be set to a 20-byte token address to observe a vault");
+  }
+  if (settlementToken === `0x${"00".repeat(20)}`) {
+    throw new Error("SETTLEMENT_TOKEN must not be the zero address");
+  }
+  return { rpcUrl, chainId, vaultAddress, settlementToken, startBlock, confirmations };
 }

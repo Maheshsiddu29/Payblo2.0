@@ -9,7 +9,7 @@ import { ProtocolError } from "@payblo/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPool, runMigrations, withTransaction } from "../src/db.ts";
-import { INTENT_EVENTS_ABI, VAULT_EVENTS_ABI, decodeVaultLog } from "../src/chain/events.ts";
+import { INTENT_EVENTS_ABI, VAULT_EVENTS_ABI, decodeIntentConsumedLog, decodeVaultLog } from "../src/chain/events.ts";
 import {
   MAX_BLOCK_SPAN,
   advanceCursor,
@@ -24,6 +24,7 @@ const ORDER_ID = `0x${"11".repeat(32)}` as Bytes32;
 const OWNER = `0x${"22".repeat(20)}` as Address;
 const SETTLER = `0x${"33".repeat(20)}` as Address;
 const VAULT = `0x${"44".repeat(20)}` as Address;
+const ASSET = `0x${"66".repeat(20)}` as Address;
 const REF_HASH = `0x${"55".repeat(32)}` as Bytes32;
 const ZERO_ADDRESS = `0x${"00".repeat(20)}` as Address;
 const ZERO_BYTES32 = `0x${"00".repeat(32)}` as Bytes32;
@@ -82,8 +83,7 @@ function vaultLog(eventName: string, args: Record<string, unknown>): Log {
  * Inputs:
  *   intentId - Intent the order consumed.
  *   orderId - Order it created.
- *   overrides - Log fields to replace, so a test can place it in the same
- *   transaction and block as its OrderCreated log.
+ *   created - OrderCreated log that preceded this binding in the same transaction.
  *
  * Returns:
  *   A log carrying real encoded topics.
@@ -93,7 +93,7 @@ function vaultLog(eventName: string, args: Record<string, unknown>): Log {
 function intentConsumedLog(
   intentId: Bytes32,
   orderId: Bytes32,
-  overrides: Partial<Log> = {},
+  created: Log,
 ): Log {
   const topics = encodeEventTopics({
     abi: INTENT_EVENTS_ABI,
@@ -101,16 +101,10 @@ function intentConsumedLog(
     args: { intentId, orderId },
   });
   return {
-    address: VAULT,
+    ...created,
     topics,
     data: "0x",
-    blockNumber: 100n,
-    blockHash: `0x${"ab".repeat(32)}`,
-    transactionHash: `0x${randomBytes(32).toString("hex")}`,
-    transactionIndex: 0,
-    logIndex: 2,
-    removed: false,
-    ...overrides,
+    logIndex: created.logIndex! + 1,
   } as unknown as Log;
 }
 
@@ -226,6 +220,13 @@ describe("vault event decoding", () => {
     assert.equal(event.setsProviderRefHash, false);
   });
 
+  it("rejects malformed known signatures instead of treating them as unrelated", () => {
+    const created = vaultLog("OrderCreated", { orderId: ORDER_ID, owner: OWNER, maxDebitUsdc: 1n });
+    assert.throws(() => decodeVaultLog({ ...created, data: "0x" }), /Malformed/);
+    const consumed = intentConsumedLog(REF_HASH, ORDER_ID, created);
+    assert.throws(() => decodeIntentConsumedLog({ ...consumed, topics: [consumed.topics[0]!] }), /Malformed/);
+  });
+
   it("ignores a log that is not one of the order events", () => {
     // Deposited moves a customer balance and names no order. Decoding it would
     // invite writing an order row for a log that identifies none.
@@ -336,12 +337,22 @@ describe("chain configuration", () => {
       CHAIN_ID: "296",
       VAULT_ADDRESS: VAULT,
       VAULT_START_BLOCK: "1234",
+      SETTLEMENT_TOKEN: ASSET,
     });
     assert.ok(config !== null);
     assert.equal(config.chainId, 296n);
     assert.equal(config.vaultAddress, VAULT);
     assert.equal(config.startBlock, 1234n);
     assert.equal(config.confirmations, 0n);
+  });
+
+  it("requires a nonzero settlement token whenever the observer is configured", () => {
+    const config = {
+      CHAIN_RPC_URL: "https://example.invalid/rpc", CHAIN_ID: "296",
+      VAULT_ADDRESS: VAULT, VAULT_START_BLOCK: "1",
+    };
+    assert.throws(() => loadChainConfig(config), /SETTLEMENT_TOKEN/);
+    assert.throws(() => loadChainConfig({ ...config, SETTLEMENT_TOKEN: ZERO_ADDRESS }), /SETTLEMENT_TOKEN/);
   });
 
   it("refuses a half-configured observer rather than reading the wrong vault", () => {
@@ -464,7 +475,7 @@ describe(
           randomBytes(12),
           randomBytes(16),
           `0x${randomBytes(32).toString("hex")}`,
-          `0x${"66".repeat(20)}`,
+          ASSET,
           maxDebitUsdc.toString(),
           maxFeeUsdc.toString(),
           minInrPaise.toString(),
@@ -495,6 +506,7 @@ describe(
      *   orders - What getOrder answers for a given order id, keyed by it.
      *   Defaults to an empty map for tests that never reach an authorization
      *   check (an AssignmentInvalidated with no OrderCreated, for instance).
+     *   settlementToken - Token returned by the vault.
      *
      * Returns:
      *   An object usable where a PublicClient is expected.
@@ -516,6 +528,7 @@ describe(
           deadline: bigint;
         }
       > = new Map(),
+      settlementToken: Address = ASSET,
     ): PublicClient {
       return {
         getChainId: async () => Number(chainId),
@@ -526,7 +539,8 @@ describe(
               log.blockNumber >= fromBlock &&
               log.blockNumber <= toBlock,
           ),
-        readContract: async ({ args }: { args: readonly [Bytes32] }) => {
+        readContract: async ({ args, functionName }: { args: readonly [Bytes32]; functionName: string }) => {
+          if (functionName === "settlementToken") return settlementToken;
           const fields = orders.get(args[0]);
           if (fields === undefined) {
             throw new Error(`stubClient has no getOrder fixture for ${args[0]}`);
@@ -623,7 +637,7 @@ describe(
         address: vault,
         blockNumber: 5n,
       } as Log;
-      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 5n });
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
       const orders = new Map([[orderId, orderFieldsFor(intent)]]);
 
       const result = await observeRange(
@@ -664,7 +678,7 @@ describe(
         address: vault,
         blockNumber: 2n,
       } as Log;
-      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 2n });
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
       const orders = new Map([[orderId, orderFieldsFor(intent)]]);
       const client = stubClient(296n, [created, consumed], orders);
 
@@ -721,6 +735,78 @@ describe(
       });
     });
 
+    it("rejects cross-transaction intent bindings and mismatched vault settlement tokens", async () => {
+      for (const mismatch of ["transaction", "token", "owner", "debit"] as const) {
+        const vault = `0x${randomBytes(20).toString("hex")}` as Address;
+        const intent = await insertIntent(OWNER, 2_000_000n);
+        const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+        const created = {
+          ...vaultLog("OrderCreated", { orderId, owner: OWNER, maxDebitUsdc: 2_000_000n }),
+          address: vault, blockNumber: 1n,
+        } as Log;
+        const consumed = intentConsumedLog(intent.intentId, orderId, created);
+        const fields = orderFieldsFor(intent);
+        if (mismatch === "transaction") consumed.transactionHash = REF_HASH;
+        if (mismatch === "owner") fields.owner = SETTLER;
+        if (mismatch === "debit") fields.maxDebitUsdc += 1n;
+        const result = await observeRange(pool, stubClient(296n, [consumed, created],
+          new Map([[orderId, fields]]), mismatch === "token" ? SETTLER : ASSET), 296n, vault, 1n, 1n);
+        assert.equal(result.applied, 0);
+        assert.equal(result.unresolved, 1);
+        assert.equal((await pool.query("SELECT 1 FROM orders WHERE order_id = $1", [orderId])).rowCount, 0);
+      }
+    });
+
+    it("re-verifies the exact creation binding even when an order row already exists", async () => {
+      const vault = `0x${randomBytes(20).toString("hex")}` as Address;
+      const intent = await insertIntent(OWNER, 2_000_000n);
+      const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const created = {
+        ...vaultLog("OrderCreated", { orderId, owner: OWNER, maxDebitUsdc: 2_000_000n }),
+        address: vault, blockNumber: 1n,
+      } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
+      const orders = new Map([[orderId, orderFieldsFor(intent)]]);
+      const result = await observeRange(pool, stubClient(296n, [created, consumed], orders), 296n, vault, 1n, 1n);
+      assert.equal(result.applied, 1);
+      // Simulate a deliberate operator rescan rather than trusting the old row.
+      await pool.query("UPDATE chain_cursors SET last_scanned_block = 0 WHERE chain_id = 296 AND vault_address = $1", [vault]);
+      await assert.rejects(
+        () => observeRange(pool, stubClient(296n, [created, { ...consumed, transactionHash: REF_HASH }], orders), 296n, vault, 1n, 1n),
+        /Cannot reverify/,
+      );
+      const row = await pool.query("SELECT intent_id, state FROM orders WHERE order_id = $1", [orderId]);
+      assert.deepEqual(row.rows[0], { intent_id: intent.intentId, state: "LOCKED" });
+    });
+
+    it("rolls back the entire range and cursor on a malformed or incomplete known log", async () => {
+      for (const damage of ["data", "position", "removed", "binding"] as const) {
+        const vault = `0x${randomBytes(20).toString("hex")}` as Address;
+        const intent = await insertIntent(OWNER, 2_000_000n);
+        const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+        const created = {
+          ...vaultLog("OrderCreated", { orderId, owner: OWNER, maxDebitUsdc: 2_000_000n }),
+          address: vault, blockNumber: 1n,
+        } as Log;
+        const consumed = intentConsumedLog(intent.intentId, orderId, created);
+        const later = {
+          ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1n }),
+          address: vault, blockNumber: 2n,
+        } as Log;
+        if (damage === "data") later.data = "0x";
+        if (damage === "position") later.transactionHash = null;
+        if (damage === "removed") later.removed = true;
+        if (damage === "binding") consumed.topics = [consumed.topics[0]!];
+        const chain = stubClient(296n, [later, consumed, created], new Map([[orderId, orderFieldsFor(intent)]]));
+        await withTransaction(pool, (tx) => readCursor(tx, 296n, vault, 1n));
+        await assert.rejects(() => observeRange(pool, chain, 296n, vault, 1n, 2n), ProtocolError);
+        assert.equal((await pool.query("SELECT 1 FROM orders WHERE order_id = $1", [orderId])).rowCount, 0);
+        await withTransaction(pool, async (tx) => {
+          assert.equal((await readCursor(tx, 296n, vault, 1n)).lastScannedBlock, 0n);
+        });
+      }
+    });
+
     it("refuses to link an order whose on-chain fields do not match the stored intent", async () => {
       // Same owner and ceiling as a legitimate intent, but the on-chain order
       // carries a different recipient commitment than what was stored. This
@@ -735,7 +821,7 @@ describe(
         address: vault,
         blockNumber: 1n,
       } as Log;
-      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
       const mismatched = {
         ...orderFieldsFor(intent),
         recipientCommitment: `0x${"ff".repeat(32)}` as Bytes32,
@@ -777,20 +863,18 @@ describe(
       const firstOrderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
       const secondOrderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
 
+      const createdOne = {
+        ...vaultLog("OrderCreated", { orderId: firstOrderId, owner, maxDebitUsdc: 3_000_000n }),
+        address: vault, blockNumber: 1n,
+      } as Log;
+      const createdTwo = {
+        ...vaultLog("OrderCreated", { orderId: secondOrderId, owner, maxDebitUsdc: 3_000_000n }),
+        address: vault, blockNumber: 1n, transactionIndex: 1, logIndex: 5,
+      } as Log;
       const logs = [
-        {
-          ...vaultLog("OrderCreated", { orderId: firstOrderId, owner, maxDebitUsdc: 3_000_000n }),
-          address: vault,
-          blockNumber: 1n,
-        },
-        intentConsumedLog(first.intentId, firstOrderId, { address: vault, blockNumber: 1n }),
-        {
-          ...vaultLog("OrderCreated", { orderId: secondOrderId, owner, maxDebitUsdc: 3_000_000n }),
-          address: vault,
-          blockNumber: 1n,
-        },
-        intentConsumedLog(second.intentId, secondOrderId, { address: vault, blockNumber: 1n }),
-      ] as Log[];
+        createdOne, intentConsumedLog(first.intentId, firstOrderId, createdOne),
+        createdTwo, intentConsumedLog(second.intentId, secondOrderId, createdTwo),
+      ];
       const orders = new Map([
         [firstOrderId, orderFieldsFor(first)],
         [secondOrderId, orderFieldsFor(second)],
@@ -818,7 +902,7 @@ describe(
         address: vault,
         blockNumber: 1n,
       } as Log;
-      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
       // QuoteAssigned names no owner and no ceiling, so its intent can only
       // come from the order row written by OrderCreated.
       const assigned = {
@@ -870,7 +954,7 @@ describe(
         address: vault,
         blockNumber: 1n,
       } as Log;
-      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
       const assigned = {
         ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1n }),
         address: vault,
@@ -888,7 +972,7 @@ describe(
 
       const result = await observeRange(
         pool,
-        stubClient(296n, [created, consumed, assigned, initiated], orders),
+        stubClient(296n, [initiated, assigned, consumed, created], orders),
         296n,
         vault,
         0n,
@@ -904,6 +988,32 @@ describe(
       assert.equal(row.rows[0]?.settler_address, SETTLER);
     });
 
+    it("applies reversed logs in canonical transaction and log order within one block", async () => {
+      const vault = `0x${randomBytes(20).toString("hex")}` as Address;
+      const intent = await insertIntent(OWNER, 2_000_000n);
+      const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const created = {
+        ...vaultLog("OrderCreated", { orderId, owner: OWNER, maxDebitUsdc: 2_000_000n }),
+        address: vault, blockNumber: 1n,
+      } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
+      const assigned = {
+        ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1n }),
+        address: vault, blockNumber: 1n, transactionIndex: 1, logIndex: 5,
+      } as Log;
+      const providerRefHash = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const initiated = {
+        ...vaultLog("PaymentInitiated", { orderId, attempt: 1n, providerRefHash }),
+        address: vault, blockNumber: 1n, transactionIndex: 1,
+        transactionHash: assigned.transactionHash, logIndex: 6,
+      } as Log;
+      const result = await observeRange(pool, stubClient(296n, [initiated, assigned, consumed, created],
+        new Map([[orderId, orderFieldsFor(intent)]])), 296n, vault, 1n, 1n);
+      assert.equal(result.applied, 3);
+      const row = await pool.query("SELECT state, settler_address, provider_ref_hash FROM orders WHERE order_id = $1", [orderId]);
+      assert.deepEqual(row.rows[0], { state: "PAYING", settler_address: SETTLER, provider_ref_hash: providerRefHash });
+    });
+
     it("preserves the attempt number through OrderCancelled instead of resetting it to zero", async () => {
       const vault = `0x${"d5".repeat(20)}` as Address;
       const owner = `0x${"d6".repeat(20)}` as Address;
@@ -914,7 +1024,7 @@ describe(
         address: vault,
         blockNumber: 1n,
       } as Log;
-      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
       const assigned = {
         ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1n }),
         address: vault,
@@ -988,6 +1098,7 @@ describe(
         CHAIN_ID: "296",
         VAULT_ADDRESS: `0x${"ec".repeat(20)}`,
         VAULT_START_BLOCK: "0",
+        SETTLEMENT_TOKEN: ASSET,
       })!;
       const now = 1_765_000_000_000;
 
@@ -1009,6 +1120,7 @@ describe(
         CHAIN_RPC_URL: "https://example.invalid/rpc",
         CHAIN_ID: "296",
         VAULT_START_BLOCK: "0",
+        SETTLEMENT_TOKEN: ASSET,
       };
       const one = loadChainConfig({ ...base, VAULT_ADDRESS: `0x${"ed".repeat(20)}` })!;
       const two = loadChainConfig({ ...base, VAULT_ADDRESS: `0x${"ee".repeat(20)}` })!;

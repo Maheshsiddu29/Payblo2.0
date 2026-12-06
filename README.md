@@ -68,6 +68,26 @@ forge build --sizes --root contracts
 `GET /healthz` returns `{ "status": "ok" }` when the API process is up.
 It does not check a database or a chain.
 
+## Chain observation safety (EX02)
+
+When the observer is enabled, set `SETTLEMENT_TOKEN` to the exact token
+returned by the deployed vault's `settlementToken()` getter. The server
+rejects a mismatch before starting the observer. Logs are sorted by
+block, transaction and log index. Malformed known events or incomplete
+historical positions roll back the range and leave the cursor unchanged.
+A new order must have its matching `IntentConsumed` event in the same
+transaction and agree with the stored authorization, including the token.
+
+Migration 004 is for a fresh pre-deployment projection only. It refuses
+existing order or receipt rows because older heuristic links cannot be
+trusted. Preserve existing data and reconcile it separately; do not
+delete financial history to make the migration pass. A database that
+already ran the earlier, unguarded migration needs separate review.
+
+The observer records unresolved authorizations without executing payouts.
+RPC completeness and historical chain reorganization recovery remain
+outside the guarantees of this projection.
+
 ## Limitations
 
 - The contracts are tested, not audited.

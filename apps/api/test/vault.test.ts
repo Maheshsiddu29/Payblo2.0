@@ -26,6 +26,7 @@ import {
   buildRecordTerminalFailureCall,
   buildReleaseAfterSuccessCall,
   readOrder,
+  assertSettlementToken,
   readSettlerBond,
 } from "../src/chain/vault.ts";
 
@@ -405,6 +406,10 @@ describe(
       assertFunctionMatches(VAULT_READ_ABI[0], vaultFunctions);
     });
 
+    it("declares the immutable settlementToken getter exactly", () => {
+      assertFunctionMatches(VAULT_READ_ABI[1], vaultFunctions);
+    });
+
     it("declares every write function with the contract's exact arguments", () => {
       for (const entry of VAULT_WRITE_ABI) {
         assertFunctionMatches(entry, vaultFunctions);
@@ -472,3 +477,11 @@ describe(
     });
   },
 );
+
+describe("vault settlement token validation", () => {
+  it("accepts the configured token and rejects a mismatch", async () => {
+    const client = { readContract: async () => ASSET } as unknown as PublicClient;
+    await assertSettlementToken(client, VAULT, ASSET);
+    await assert.rejects(() => assertSettlementToken(client, VAULT, SETTLER), /does not match configuration/);
+  });
+});

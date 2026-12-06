@@ -138,9 +138,9 @@ export class OrderIdentityMismatchError extends Error {
 /**
  * Applies one observed chain effect to the order projection.
  *
- * The chain receipt is inserted first. If that log was already recorded the
- * call stops and reports applied: false, so re-reading a block cannot move
- * the projection twice. The order row then only ever moves forward: its
+ * The receipt key is locked and checked before any order is created. A
+ * duplicate returns without side effects; conflicting identities fail closed.
+ * The order row then only ever moves forward: its
  * block number, transaction index and log index are a high-water mark, and
  * an observation whose position is not strictly after that mark is left
  * unapplied rather than overwriting newer state with older state. A field an
@@ -161,8 +161,8 @@ export class OrderIdentityMismatchError extends Error {
  *   ProtocolError AMOUNT_OVERFLOW - If an amount is out of uint256 range.
  *   ProtocolError INVALID_POLICY - If logIndex or txIndex is not a
  *   non-negative integer.
- *   OrderIdentityMismatchError - If this order id is already recorded under
- *   a different owner, intent, chain, or vault.
+ *   OrderIdentityMismatchError - If the intent owner, existing order identity
+ *   or receipt conflicts, or a non-creation event names an unknown order.
  *   ProtocolError DUPLICATE_PROVIDER_REF - If recording this attempt would
  *   reuse a provider reference already bound to a different order or attempt.
  */
@@ -180,34 +180,52 @@ export async function applyChainObservation(
   const providerRefHash =
     observation.providerRefHash === null ? null : parseBytes32(observation.providerRefHash);
 
-  if (observation.logIndex < 0 || !Number.isInteger(observation.logIndex)) {
+  if (observation.logIndex < 0 || !Number.isSafeInteger(observation.logIndex)) {
     throw new ProtocolError(ProtocolCode.INVALID_POLICY, "logIndex must be a non-negative integer");
   }
-  if (observation.txIndex < 0 || !Number.isInteger(observation.txIndex)) {
+  if (observation.txIndex < 0 || !Number.isSafeInteger(observation.txIndex)) {
     throw new ProtocolError(ProtocolCode.INVALID_POLICY, "txIndex must be a non-negative integer");
   }
 
-  const existing = await client.query<{
-    intent_id: string;
-    owner_address: string;
-    chain_id: string;
-    vault_address: string;
+  const chainId = amountToDecimalString(observation.chainId);
+  const txHash = parseBytes32(observation.txHash);
+  // Serialize competing writes to the same receipt before any order mutation.
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+    `payblo:receipt:${chainId}:${txHash}:${observation.logIndex}`,
+  ]);
+  const prior = await client.query<{
+    order_id: string;
+    kind: string;
+    block_number: string;
+    block_hash: string;
+    tx_index: number;
   }>(
-    `SELECT intent_id, owner_address, chain_id::text AS chain_id, vault_address
-       FROM orders WHERE order_id = $1`,
-    [orderId],
+    `SELECT order_id, kind, block_number::text, block_hash, tx_index
+       FROM chain_receipts WHERE chain_id = $1 AND tx_hash = $2 AND log_index = $3`,
+    [chainId, txHash, observation.logIndex],
   );
-  const existingRow = existing.rows[0];
-  if (existingRow !== undefined) {
-    if (
-      existingRow.intent_id !== intentId ||
-      existingRow.owner_address !== ownerAddress ||
-      existingRow.chain_id !== amountToDecimalString(observation.chainId) ||
-      existingRow.vault_address !== vaultAddress
-    ) {
-      throw new OrderIdentityMismatchError(orderId);
-    }
-  } else {
+  // Lock the intent even on replay, and reject a forged owner.
+  const intent = await client.query<{ owner_address: string }>(
+    "SELECT owner_address FROM intents WHERE intent_id = $1 FOR UPDATE",
+    [intentId],
+  );
+  if (intent.rows[0]?.owner_address !== ownerAddress) {
+    throw new OrderIdentityMismatchError(orderId);
+  }
+  const priorRow = prior.rows[0];
+  if (
+    priorRow !== undefined &&
+    (
+      priorRow.order_id !== orderId ||
+      priorRow.kind !== observation.kind ||
+      priorRow.block_number !== amountToDecimalString(observation.blockNumber) ||
+      priorRow.block_hash !== blockHash ||
+      priorRow.tx_index !== observation.txIndex
+    )
+  ) {
+    throw new OrderIdentityMismatchError(orderId);
+  }
+  if (observation.kind === "OrderCreated" && priorRow === undefined) {
     // The high-water mark columns are left to their defaults, which sit
     // strictly before any real block position, so the update below always
     // applies even for this order's very first observation.
@@ -234,6 +252,29 @@ export async function applyChainObservation(
     );
   }
 
+  // Check the row after INSERT: an overlapping transaction may have won.
+  const existing = await client.query<{
+    intent_id: string;
+    owner_address: string;
+    chain_id: string;
+    vault_address: string;
+  }>(
+    `SELECT intent_id, owner_address, chain_id::text AS chain_id, vault_address
+       FROM orders WHERE order_id = $1 FOR UPDATE`,
+    [orderId],
+  );
+  const row = existing.rows[0];
+  if (
+    row === undefined ||
+    row.intent_id !== intentId ||
+    row.owner_address !== ownerAddress ||
+    row.chain_id !== chainId ||
+    row.vault_address !== vaultAddress
+  ) {
+    throw new OrderIdentityMismatchError(orderId);
+  }
+  if (priorRow !== undefined) return { applied: false };
+
   const receipt = await client.query(
     `INSERT INTO chain_receipts (chain_id, tx_hash, log_index, order_id, kind, block_number, block_hash, tx_index)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -251,7 +292,8 @@ export async function applyChainObservation(
   );
 
   if (receipt.rowCount === 0) {
-    return { applied: false };
+    // Unexpected conflict: roll back this transaction, including a new order.
+    throw new OrderIdentityMismatchError(orderId);
   }
 
   const updated = await client.query<{ settler_address: string | null; attempt: string }>(

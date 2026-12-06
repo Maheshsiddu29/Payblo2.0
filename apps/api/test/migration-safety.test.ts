@@ -192,5 +192,30 @@ describe(
         /jobs_lease_matches_state/,
       );
     });
+    it("migration 004 refuses legacy order projections without deleting their data", async () => {
+      const intentId = `0x${randomBytes(32).toString("hex")}`;
+      const orderId = `0x${randomBytes(32).toString("hex")}`;
+      const owner = `0x${"11".repeat(20)}`;
+      const asset = `0x${"22".repeat(20)}`;
+      const vault = `0x${"33".repeat(20)}`;
+      const txHash = `0x${randomBytes(32).toString("hex")}`;
+      await pool.query(`INSERT INTO intents (
+        intent_id, owner_id, owner_address, idempotency_key, request_digest,
+        recipient_commitment, recipient_ciphertext, recipient_iv, recipient_tag, recipient_salt,
+        settlement_asset, max_debit_usdc, max_fee_usdc, min_inr_paise, risk_preference, deadline_seconds
+      ) VALUES ($1, 'legacy', $2, 'legacy', $1, $1, $3, $4, $5, $1, $6, 100, 1, 1, 'BALANCED', 4000000000)`,
+      [intentId, owner, randomBytes(16), randomBytes(12), randomBytes(16), asset]);
+      await pool.query(`INSERT INTO orders (order_id, intent_id, owner_address, state, chain_id, vault_address)
+        VALUES ($1,$2,$3,'LOCKED',296,$4)`, [orderId, intentId, owner, vault]);
+      await pool.query(`INSERT INTO chain_receipts (chain_id, tx_hash, log_index, order_id, kind)
+        VALUES (296,$1,0,$2,'OrderCreated')`, [txHash, orderId]);
+      const sql = await migrationSql("004_monotonic_projection.sql");
+      await assert.rejects(() => pool.query(sql), /fresh pre-deployment projection/);
+      assert.equal((await pool.query("SELECT 1 FROM orders WHERE order_id = $1", [orderId])).rowCount, 1);
+      assert.equal((await pool.query("SELECT 1 FROM chain_receipts WHERE tx_hash = $1", [txHash])).rowCount, 1);
+      const columns = await pool.query(`SELECT 1 FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = 'orders' AND column_name = 'last_block_number'`, [schema]);
+      assert.equal(columns.rowCount, 0);
+    });
   },
 );

@@ -17,12 +17,10 @@ import {
 } from "../orders.ts";
 import {
   type DecodedVaultEvent,
-  INTENT_EVENTS_ABI,
-  VAULT_EVENTS_ABI,
   decodeIntentConsumedLog,
   decodeVaultLog,
 } from "./events.ts";
-import { readOrder } from "./vault.ts";
+import { readOrder, readSettlementToken } from "./vault.ts";
 
 /**
  * Largest block span read in one request.
@@ -181,10 +179,8 @@ export async function advanceCursor(
  * this is not re-deriving that link. It is checking that our own stored
  * intent still describes the same authorization the order actually locked:
  * owner, recipient commitment, debit ceiling, fee ceiling, minimum recipient
- * amount, and deadline. settlementAsset is not checked here because the
- * vault has exactly one settlement token for every order, already enforced
- * by AssetMismatch on chain; there is no order-specific value to compare it
- * against. riskPreference is not checked because the vault does not store
+ * amount, deadline and the vault's immutable settlement token.
+ * riskPreference is not checked because the vault does not store
  * it on the order at all, so chain observation has nothing to compare.
  *
  * Inputs:
@@ -194,6 +190,7 @@ export async function advanceCursor(
  *   intentId - Intent id read from IntentConsumed.
  *   orderId - Order id the intent was consumed into.
  *   ownerAddress - Owner read from the OrderCreated event.
+ *   maxDebitUsdc - Debit ceiling emitted by OrderCreated.
  *
  * Returns:
  *   Null when the order matches the stored intent. Otherwise a short reason
@@ -201,7 +198,7 @@ export async function advanceCursor(
  *
  * Errors:
  *   ProtocolError INVALID_ADDRESS - If a stored address or id is malformed.
- *   Error - If the chain read fails for a reason other than an unknown order.
+ *   Error - If a chain read fails.
  */
 async function checkIntentAuthorization(
   client: PoolClient,
@@ -210,16 +207,18 @@ async function checkIntentAuthorization(
   intentId: Bytes32,
   orderId: Bytes32,
   ownerAddress: Address,
+  maxDebitUsdc: bigint,
 ): Promise<string | null> {
   const result = await client.query<{
     owner_address: string;
     recipient_commitment: string;
+    settlement_asset: string;
     max_debit_usdc: string;
     max_fee_usdc: string;
     min_inr_paise: string;
     deadline_seconds: string;
   }>(
-    `SELECT owner_address, recipient_commitment,
+    `SELECT owner_address, recipient_commitment, settlement_asset,
             max_debit_usdc::text AS max_debit_usdc, max_fee_usdc::text AS max_fee_usdc,
             min_inr_paise::text AS min_inr_paise, deadline_seconds::text AS deadline_seconds
        FROM intents WHERE intent_id = $1`,
@@ -233,7 +232,13 @@ async function checkIntentAuthorization(
     return "Order owner does not match the stored intent's owner";
   }
 
+  if (await readSettlementToken(chainClient, vaultAddress) !== parseAddress(intentRow.settlement_asset)) {
+    return "Vault settlement token does not match the stored intent";
+  }
   const order = await readOrder(chainClient, vaultAddress, orderId);
+  if (order.owner !== ownerAddress || order.maxDebitUsdc !== maxDebitUsdc) {
+    return "OrderCreated owner or debit ceiling does not match the on-chain order";
+  }
   if (order.recipientCommitment !== parseBytes32(intentRow.recipient_commitment as Bytes32)) {
     return "Order recipient commitment does not match the stored intent";
   }
@@ -268,7 +273,7 @@ async function checkIntentAuthorization(
  *
  * Errors:
  *   ProtocolError INVALID_POLICY - If the log is missing a block position
- *   field, which observeRange's own filtering should already have excluded.
+ *   field, which observeRange has already validated.
  */
 export function toObservation(
   event: DecodedVaultEvent,
@@ -313,34 +318,61 @@ export function toObservation(
 }
 
 /**
- * Keeps only logs this vault emitted, that are not part of a reorged-away
- * block, and that carry a complete block position.
- *
- * getLogs already filters by address server-side, and a bounded historical
- * range should never return a pending or removed log; this is defense
- * against a relay that does not honor that, not the primary mechanism.
- *
+ * Validates historical logs and sorts them by their exact chain position.
  * Inputs:
- *   logs - Logs as the chain client returned them.
- *   vaultAddress - Vault being observed.
- *
+ *   logs - Raw logs returned by the RPC.
+ *   vaultAddress - Configured emitter.
+ *   fromBlock, toBlock - Inclusive requested range.
  * Returns:
- *   The logs worth decoding.
- *
+ *   Logs ordered by block, transaction and log index.
+ * Errors:
+ *   ProtocolError - Removed, incomplete or invalid logs make the range unsafe.
+ */
+function canonicalLogs(
+  logs: readonly Log[],
+  vaultAddress: Address,
+  fromBlock: bigint,
+  toBlock: bigint,
+): Log[] {
+  for (const log of logs) {
+    if (
+      parseAddress(log.address) !== vaultAddress ||
+      log.removed ||
+      log.blockNumber == null ||
+      log.blockNumber < fromBlock ||
+      log.blockNumber > toBlock ||
+      log.transactionHash == null ||
+      log.blockHash == null ||
+      log.transactionIndex == null ||
+      !Number.isSafeInteger(log.transactionIndex) ||
+      log.transactionIndex < 0 ||
+      log.logIndex == null ||
+      !Number.isSafeInteger(log.logIndex) ||
+      log.logIndex < 0
+    ) {
+      throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Invalid historical vault log position or emitter");
+    }
+    parseBytes32(log.blockHash);
+    parseBytes32(log.transactionHash);
+  }
+  return [...logs].sort((a, b) => {
+    if (a.blockNumber! < b.blockNumber!) return -1;
+    if (a.blockNumber! > b.blockNumber!) return 1;
+    return a.transactionIndex! - b.transactionIndex! || a.logIndex! - b.logIndex!;
+  });
+}
+
+/**
+ * Identifies an intent binding within the exact transaction that created its order.
+ * Inputs:
+ *   log - Validated historical log.
+ *   orderId - Order named in the event.
+ * Returns:
+ *   Canonical transaction and order key.
  * Errors: None.
  */
-function filterCanonicalLogs(logs: readonly Log[], vaultAddress: Address): Log[] {
-  return logs.filter((log) => {
-    if (log.removed) return false;
-    if (parseAddress(log.address as Address) !== vaultAddress) return false;
-    return (
-      log.transactionHash !== null &&
-      log.logIndex !== null &&
-      log.blockNumber !== null &&
-      log.blockHash !== null &&
-      log.transactionIndex !== null
-    );
-  });
+function bindingKey(log: Log, orderId: Bytes32): string {
+  return `${log.blockNumber}:${log.blockHash!.toLowerCase()}:${log.transactionHash!.toLowerCase()}:${log.transactionIndex}:${orderId}`;
 }
 
 /**
@@ -408,20 +440,28 @@ export async function observeRange(
 
     const rawLogs = await client.getLogs({
       address: vault,
-      events: [...VAULT_EVENTS_ABI, ...INTENT_EVENTS_ABI],
       fromBlock,
       toBlock,
     });
-    const logs = filterCanonicalLogs(rawLogs, vault);
+    // Request raw logs: ABI-filtered RPC helpers can discard malformed known events.
+    const logs = canonicalLogs(rawLogs, vault, fromBlock, toBlock);
 
     // IntentConsumed and the OrderCreated it names are emitted by the same
     // call, so they are always in this same range; built first so the
     // lifecycle pass below never needs a heuristic fallback.
-    const intentByOrderId = new Map<Bytes32, Bytes32>();
+    const bindings = new Map<string, { intentId: Bytes32; logIndex: number }>();
     for (const log of logs) {
       const consumed = decodeIntentConsumedLog(log);
       if (consumed !== null) {
-        intentByOrderId.set(consumed.orderId, consumed.intentId);
+        const key = bindingKey(log, consumed.orderId);
+        const existing = bindings.get(key);
+        if (
+          existing !== undefined &&
+          (existing.intentId !== consumed.intentId || existing.logIndex !== log.logIndex)
+        ) {
+          throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Conflicting IntentConsumed logs");
+        }
+        bindings.set(key, { intentId: consumed.intentId, logIndex: log.logIndex! });
       }
     }
 
@@ -434,7 +474,7 @@ export async function observeRange(
       if (event === null) continue;
       decoded += 1;
 
-      const link = await resolveOrderLink(tx, client, vault, event, intentByOrderId);
+      const link = await resolveOrderLink(tx, client, chainId, vault, event, log, bindings);
       if (!link.ok) {
         unresolved += 1;
         await recordUnresolvedObservation(tx, {
@@ -474,44 +514,58 @@ export async function observeRange(
  *   chainClient - Chain client, used to verify a fresh OrderCreated.
  *   vaultAddress - Vault being observed.
  *   event - Decoded vault event.
- *   intentByOrderId - Intent ids this range's IntentConsumed logs named, by order id.
+ *   chainId - Expected chain.
+ *   log - Canonical event position.
+ *   bindings - IntentConsumed bindings indexed by exact transaction and order.
  *
  * Returns:
  *   The intent id and owner when the order can be identified and verified,
  *   or a reason it cannot.
  *
  * Errors:
- *   ProtocolError - If a stored address or id is malformed.
+ *   ProtocolError - If an id is malformed or an existing order fails re-verification.
  */
 async function resolveOrderLink(
   client: PoolClient,
   chainClient: PublicClient,
+  chainId: bigint,
   vaultAddress: Address,
   event: DecodedVaultEvent,
-  intentByOrderId: ReadonlyMap<Bytes32, Bytes32>,
+  log: Log,
+  bindings: ReadonlyMap<string, { intentId: Bytes32; logIndex: number }>,
 ): Promise<{ ok: true; intentId: Bytes32; ownerAddress: Address } | { ok: false; reason: string }> {
-  const existing = await client.query<{ intent_id: string; owner_address: string }>(
-    "SELECT intent_id, owner_address FROM orders WHERE order_id = $1",
+  const existing = await client.query<{
+    intent_id: string;
+    owner_address: string;
+    chain_id: string;
+    vault_address: string;
+  }>(
+    "SELECT intent_id, owner_address, chain_id::text, vault_address FROM orders WHERE order_id = $1",
     [event.orderId],
   );
   const row = existing.rows[0];
-  if (row !== undefined) {
-    return {
-      ok: true,
-      intentId: row.intent_id as Bytes32,
-      ownerAddress: parseAddress(row.owner_address as Address),
-    };
+  if (row !== undefined && (row.chain_id !== chainId.toString() || parseAddress(row.vault_address) !== vaultAddress)) {
+    return { ok: false, reason: "Order belongs to a different chain or vault" };
   }
-
-  if (event.ownerAddress === null) {
-    return { ok: false, reason: "Event names no order and no order row exists yet" };
+  if (event.name !== "OrderCreated") {
+    return row === undefined
+      ? { ok: false, reason: "Event names no order and no order row exists yet" }
+      : { ok: true, intentId: parseBytes32(row.intent_id), ownerAddress: parseAddress(row.owner_address) };
   }
-
-  const intentId = intentByOrderId.get(event.orderId);
-  if (intentId === undefined) {
-    return { ok: false, reason: "No IntentConsumed log in this range named this order" };
+  if (event.ownerAddress === null || event.maxDebitUsdc === null) {
+    throw new ProtocolError(ProtocolCode.INVALID_POLICY, "OrderCreated is missing authorization fields");
   }
-
+  const binding = bindings.get(bindingKey(log, event.orderId));
+  if (binding === undefined || binding.logIndex <= log.logIndex!) {
+    if (row !== undefined) {
+      throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Cannot reverify the stored order's intent binding");
+    }
+    return { ok: false, reason: "No IntentConsumed log in the same transaction after OrderCreated" };
+  }
+  const intentId = binding.intentId;
+  if (row !== undefined && (row.intent_id !== intentId || parseAddress(row.owner_address) !== event.ownerAddress)) {
+    throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Order identity conflicts with the verified stored identity");
+  }
   const mismatch = await checkIntentAuthorization(
     client,
     chainClient,
@@ -519,10 +573,13 @@ async function resolveOrderLink(
     intentId,
     event.orderId,
     event.ownerAddress,
+    event.maxDebitUsdc,
   );
   if (mismatch !== null) {
+    if (row !== undefined) {
+      throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Cannot reverify the stored order: " + mismatch);
+    }
     return { ok: false, reason: mismatch };
   }
-
   return { ok: true, intentId, ownerAddress: event.ownerAddress };
 }

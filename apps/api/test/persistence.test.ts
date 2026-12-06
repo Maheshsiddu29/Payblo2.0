@@ -657,6 +657,72 @@ describe("persistence", { skip }, () => {
     assert.equal(order.rows[0]?.attempt, "1");
   });
 
+  it("fences concurrent receipt reuse before another order can be inserted", async () => {
+    const caller = { ownerId: "demo", ownerAddress: OWNER };
+    const first = (await createIntent(pool, config, caller, intentRequest(), nowSeconds())).record;
+    const second = (await createIntent(pool, config, caller, intentRequest(), nowSeconds())).record;
+    const observation = {
+      chainId: 296n, txHash: hex32(), logIndex: 3, blockNumber: 1n, blockHash: hex32(), txIndex: 0,
+      kind: "OrderCreated", orderId: hex32(), intentId: first.intentId, ownerAddress: OWNER,
+      vaultAddress: VAULT, state: OrderState.LOCKED, attempt: 0n, settlerAddress: null,
+      providerRefHash: null, providerStatus: ProviderStatus.NONE, terminalFailureVerified: false,
+      setsAttempt: true, setsSettler: true, setsProviderRefHash: true, recordsAttempt: false,
+    } as const;
+    const conflicting = { ...observation, orderId: hex32(), intentId: second.intentId };
+    const results = await Promise.allSettled([
+      withTransaction(pool, (client) => applyChainObservation(client, observation)),
+      withTransaction(pool, (client) => applyChainObservation(client, conflicting)),
+    ]);
+    const accepted = results.filter((result) => result.status === "fulfilled");
+    const rejected = results.filter((result) => result.status === "rejected");
+    assert.equal(accepted.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.ok(rejected[0]?.reason instanceof OrderIdentityMismatchError);
+    const rows = await pool.query("SELECT order_id FROM orders WHERE order_id = ANY($1)", [[observation.orderId, conflicting.orderId]]);
+    assert.equal(rows.rowCount, 1);
+  });
+
+  it("rechecks identity when concurrent creation observations race for the same order id", async () => {
+    const caller = { ownerId: "demo", ownerAddress: OWNER };
+    const first = (await createIntent(pool, config, caller, intentRequest(), nowSeconds())).record;
+    const second = (await createIntent(pool, config, caller, intentRequest(), nowSeconds())).record;
+    const observation = {
+      chainId: 296n, txHash: hex32(), logIndex: 3, blockNumber: 1n, blockHash: hex32(), txIndex: 0,
+      kind: "OrderCreated", orderId: hex32(), intentId: first.intentId, ownerAddress: OWNER,
+      vaultAddress: VAULT, state: OrderState.LOCKED, attempt: 0n, settlerAddress: null,
+      providerRefHash: null, providerStatus: ProviderStatus.NONE, terminalFailureVerified: false,
+      setsAttempt: true, setsSettler: true, setsProviderRefHash: true, recordsAttempt: false,
+    } as const;
+    const conflicting = { ...observation, txHash: hex32(), intentId: second.intentId };
+    const results = await Promise.allSettled([
+      withTransaction(pool, (client) => applyChainObservation(client, observation)),
+      withTransaction(pool, (client) => applyChainObservation(client, conflicting)),
+    ]);
+    assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+    const rejected = results.find((result) => result.status === "rejected");
+    assert.ok(rejected?.reason instanceof OrderIdentityMismatchError);
+    const receipts = await pool.query("SELECT tx_hash FROM chain_receipts WHERE order_id = $1", [observation.orderId]);
+    assert.equal(receipts.rowCount, 1);
+  });
+
+  it("rejects forged owners and non-creation events before inserting a new order", async () => {
+    const caller = { ownerId: "demo", ownerAddress: OWNER };
+    const { record } = await createIntent(pool, config, caller, intentRequest(), nowSeconds());
+    const observation = {
+      chainId: 296n, txHash: hex32(), logIndex: 3, blockNumber: 1n, blockHash: hex32(), txIndex: 0,
+      kind: "OrderCreated", orderId: hex32(), intentId: record.intentId, ownerAddress: OTHER_OWNER,
+      vaultAddress: VAULT, state: OrderState.LOCKED, attempt: 0n, settlerAddress: null,
+      providerRefHash: null, providerStatus: ProviderStatus.NONE, terminalFailureVerified: false,
+      setsAttempt: true, setsSettler: true, setsProviderRefHash: true, recordsAttempt: false,
+    } as const;
+    await assert.rejects(() => withTransaction(pool, (client) => applyChainObservation(client, observation)), OrderIdentityMismatchError);
+    await assert.rejects(() => withTransaction(pool, (client) => applyChainObservation(client, {
+      ...observation, kind: "QuoteAssigned", ownerAddress: OWNER,
+    })), OrderIdentityMismatchError);
+    assert.equal((await pool.query("SELECT 1 FROM orders WHERE order_id = $1", [observation.orderId])).rowCount, 0);
+    assert.equal((await pool.query("SELECT 1 FROM chain_receipts WHERE tx_hash = $1", [observation.txHash])).rowCount, 0);
+  });
+
   it("refuses an observation whose owner, intent, chain or vault disagrees with what is recorded", async () => {
     const { intentId, orderId } = await createIntentWithOrder();
     const otherIntent = await createIntentWithOrder({ ownerId: "other", ownerAddress: OTHER_OWNER });
