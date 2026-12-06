@@ -87,10 +87,18 @@ BEST_PRICE keeps the largest recipient amount. BALANCED allows a trusted failure
 
 Confidence on a receipt is the model's confidence in its choice, not the chance the payout succeeds. Choice probabilities must be finite, inside 0 to 1, and sum to about 1. The receipt mode is `JEV_ASSISTED`, `DETERMINISTIC`, `ABSTAINED`, or `FALLBACK`, and `executionStatus` stays `NOT_EXECUTED`. A snapshot taken from the in-process agent is `LOCAL_SIMULATED` and cannot authorize a live transaction. Live execution needs an injected state reader. No Hedera transaction and no HCS message are sent.
 
+## Treasury
+
+Each settler evaluates one chain at a time. `targetSettlement` is the desired spendable wallet balance and does not include outstanding exposure, so exposure is added once. Bonded collateral, reserved bond, customer deposits, and reported fiat are not spendable inventory. Hedera balances are not added to Uniswap balances, and token amounts stay in their own native units.
+
+The closed actions are `HOLD`, `TOP_UP_SETTLEMENT_TOKEN`, `REDUCE_EXCESS_INVENTORY`, and `SUSPEND_NEW_ORDERS`. Swap sizes come from the deficit or excess, the wallet, the reserve, the remaining daily cap, and `maxSwapIn`. The cap is scoped to one chain and one source token. A top-up reserves the source tokens spent. The settlement tokens acquired are a separate figure and are not that charge. Pending spend stays when the UTC day changes. Confirmed spend from the previous day does not. Low gas forces `SUSPEND_NEW_ORDERS`, and JEV cannot replace that or change a quoted amount. JEV otherwise chooses among the closed actions. A timeout or an unknown id falls back to the deterministic action or `HOLD`.
+
+`decideTreasury` does not broadcast. It can attach an `ExecutionProposal` for the EX-05 adapter. `claimExecution` rechecks the quote, reserves the source-token cap, and simulates. It requires a durable ledger for that chain and token. It refuses a process-local ledger, a local snapshot, simulated balances, a test adapter, a reused action id, and a cap breach. An ambiguous broadcast keeps the reservation. A definitive failure releases it. The adapter interface is `readInventory`, `readGas`, `quoteExactInput`, `simulate`, `execute`, `readReceipt`, and `reconcile`. EX-02 and EX-05 own the live Hedera and Uniswap implementations. EX-03 owns the durable reservation. There is no bridge in this step.
+
 ## Limitations
 
 - The contracts are tested, not audited.
 - No live quotes, payroll, or USDC-to-INR payout.
-- No Hedera, Uniswap, ENS proof, or Cashfree client. JEV does not settle a payout.
+- No Hedera, Uniswap, ENS proof, or Cashfree client. JEV does not settle a payout, and the treasury engine does not broadcast a swap.
 - No deployment configuration and no broadcast.
 - Fee-on-transfer tokens are rejected. The attestor and coordinator are trusted roles.

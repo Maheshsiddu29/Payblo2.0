@@ -187,26 +187,49 @@ export function buildModelRequest(
       quoteAgeSeconds: "measured",
     },
   };
+  const built = buildChoiceRequest(model, JEV_QUESTION_ID, state, [
+    "Choose the best settlement candidate in `candidates` for `customerRiskPreference`.",
+    "AGGRESSIVE and BEST_PRICE require the largest amountInrPaise.",
+    "BALANCED and CONSERVATIVE may prefer a lower trustedFailureRateBps when the amounts are close.",
+    "trustedFailureRateBps includes a prior of 1 failure in 20 samples and is not a measured chance the payout succeeds.",
+    "reportedFiatLiquidityPaise is simulated demo liquidity, not a bank balance.",
+    "estimatedSettlementLatencyMs is not measured.",
+    "Choose ABSTAIN when none of the candidates should be proposed.",
+  ].join(" "), criteria);
+  return { body: built.body, candidateSetHash: built.stateHash };
+}
+
+/**
+ * Builds one Choice request for an existing closed set.
+ *
+ * Inputs:
+ *   model - Model id or alias.
+ *   questionId - Key the response must use. It is not a candidate.
+ *   state - Validated facts. Amounts are already decimal strings.
+ *   instructions - The judgment, written in full.
+ *   criteria - Option id to a local description. Include ABSTAIN when declining is allowed.
+ *
+ * Returns:
+ *   body - Canonical JSON request.
+ *   stateHash - Hash of the state object.
+ *
+ * Errors: None.
+ */
+export function buildChoiceRequest(
+  model: string,
+  questionId: string,
+  state: unknown,
+  instructions: string,
+  criteria: Readonly<Record<string, string>>,
+): { body: string; stateHash: Hex } {
   const body = canonical({
     model,
     state,
     questions: {
-      [JEV_QUESTION_ID]: {
-        type: "choice",
-        instructions: [
-          "Choose the best settlement candidate in `candidates` for `customerRiskPreference`.",
-          "AGGRESSIVE and BEST_PRICE require the largest amountInrPaise.",
-          "BALANCED and CONSERVATIVE may prefer a lower trustedFailureRateBps when the amounts are close.",
-          "trustedFailureRateBps includes a prior of 1 failure in 20 samples and is not a measured chance the payout succeeds.",
-          "reportedFiatLiquidityPaise is simulated demo liquidity, not a bank balance.",
-          "estimatedSettlementLatencyMs is not measured.",
-          "Choose ABSTAIN when none of the candidates should be proposed.",
-        ].join(" "),
-        criteria,
-      },
+      [questionId]: { type: "choice", instructions, criteria },
     },
   });
-  return { body, candidateSetHash: keccak256(toBytes(canonical(state))) };
+  return { body, stateHash: keccak256(toBytes(canonical(state))) };
 }
 
 /**
@@ -217,6 +240,7 @@ export function buildModelRequest(
  *   body - Canonical request JSON.
  *   transport - HTTP implementation. Tests inject this.
  *   allowedIds - Opaque local ids in the closed set, without ABSTAIN.
+ *   questionId - Answer key to read. Defaults to the settlement question.
  *
  * Returns:
  *   The parsed choice, or a reason code. Model text is not returned.
@@ -228,6 +252,7 @@ export async function askJev(
   body: string,
   transport: JevTransport,
   allowedIds: readonly string[],
+  questionId: string = JEV_QUESTION_ID,
 ): Promise<JevCallResult> {
   if (!config.apiKey) return { ok: false, reason: "MISSING_CREDENTIALS", latencyMs: null };
   const started = Date.now();
@@ -248,7 +273,7 @@ export async function askJev(
   }
   const latencyMs = elapsed(started);
   if (response.status !== 200) return { ok: false, reason: httpReason(response.status), latencyMs };
-  return parseChoice(response.body, allowedIds, latencyMs);
+  return parseChoice(response.body, allowedIds, latencyMs, questionId);
 }
 
 /**
@@ -342,13 +367,14 @@ function candidateState(candidate: ClosedCandidate): Record<string, string | nul
  *   body - Response text.
  *   allowedIds - Opaque candidate ids from the closed set.
  *   latencyMs - Measured request time in milliseconds.
+ *   questionId - Answer key expected in the response.
  *
  * Returns:
  *   A choice result, or MALFORMED or UNKNOWN_CANDIDATE.
  *
  * Errors: None.
  */
-function parseChoice(body: string, allowedIds: readonly string[], latencyMs: bigint): JevCallResult {
+function parseChoice(body: string, allowedIds: readonly string[], latencyMs: bigint, questionId: string): JevCallResult {
   if (body.length > MAX_JEV_RESPONSE_BYTES) return { ok: false, reason: "MALFORMED", latencyMs };
   let parsed: unknown;
   try {
@@ -363,7 +389,7 @@ function parseChoice(body: string, allowedIds: readonly string[], latencyMs: big
   if (!usage) return { ok: false, reason: "MALFORMED", latencyMs };
   const answers = parsed.answers;
   if (!isRecord(answers)) return { ok: false, reason: "MALFORMED", latencyMs };
-  const answer = answers[JEV_QUESTION_ID];
+  const answer = answers[questionId];
   if (!isRecord(answer)) return { ok: false, reason: "MALFORMED", latencyMs };
   if (answer.type !== "choice" || typeof answer.choice !== "string") return { ok: false, reason: "MALFORMED", latencyMs };
   const confidenceBps = unitToBps(answer.confidence);

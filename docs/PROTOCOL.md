@@ -214,6 +214,8 @@ not permission to move funds.
 
 The API asks TypeSafe JEV to choose among quotes that already passed eligibility. The call is advisory. It does not sign, settle, or replace customer authorization, collateral checks, or the settlement lifecycle. A model response is not an authorization. If the call is missing, late, or malformed, the deterministic winner is used only when a fresh state read still accepts it. Explicit abstention selects nothing. The client does not publish an HCS message or submit a transaction.
 
+The same client can choose a treasury action for one settler on one chain: hold, top up the settlement token, reduce excess inventory, or suspend new orders. The target balance does not include outstanding exposure. Bond, reserved collateral, customer deposits, and reported fiat are not wallet inventory. The daily cap is one chain and one source token. Settlement tokens acquired are not the source-token spend. A treasury decision is not a transaction. Live reservation requires a durable ledger for that chain and token. An ambiguous broadcast keeps the reservation. A local or simulated snapshot cannot authorize it. Hedera and Uniswap inventories are separate until a bridge exists.
+
 ## Trust
 
 - The vault's token is trusted to report its own decimals and to transfer
@@ -278,7 +280,7 @@ There is no bond slashing.
 - Daily spend and slippage limits are off chain. The vault enforces the
   locked authorization, not the execution policy.
 - ENS namehash is stored and not proven.
-- No proxy and no payout-provider client. JEV is advisory and is off unless `JEV_ENABLED=true`.
+- No proxy and no payout-provider client. JEV is advisory and is off unless `JEV_ENABLED=true`. The treasury engine does not broadcast a swap.
 - These contracts have tests, not an audit.
 
 ## Unresolved
