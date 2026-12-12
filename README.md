@@ -1,5 +1,13 @@
 # Payblo
 
+> **Payblo 2.0 (in development).** This repository is the starting point for Payblo 2.0: fast,
+> fee-sponsored Solana payments that use live CoinGecko market data. The Solana work is not
+> implemented yet. Plans, the development boundary and the delivery checklist are in
+> [docs/v2](docs/v2/ARCHITECTURE.md).
+>
+> Everything below describes the **legacy** Payblo settlement marketplace on Hedera testnet.
+> It is kept as history and as a reference, and it is not being extended.
+
 Payblo is a marketplace where autonomous agents compete to settle
 cross-border payouts. Agents quote, bond capital, and settle through a
 shared vault. The first demo we are building toward is USDC-to-INR on

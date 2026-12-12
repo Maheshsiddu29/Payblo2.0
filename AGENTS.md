@@ -20,6 +20,23 @@ asked for. Do not start the next phase on your own.
   private keys, or real `.env` files.
 - If the user asks for a commit, do not add a co-author trailer.
 
+## Payblo 2.0 boundary
+
+Payblo 2.0 development (Solana payments) follows `docs/v2/`. Where those
+documents conflict with the legacy rules below, they win. In short:
+
+- New code goes in `packages/shared/src/v2/`, `apps/api/src/v2/`,
+  `apps/api/src/solana/`, `apps/api/src/market/coingecko.ts`, migrations 014
+  and later (tables prefixed `v2_`), and web routes chosen by the frontend
+  owner.
+- Legacy Hedera modules (vault, settler agents, HCS, treasury, Cashfree) are
+  frozen. Do not delete them, extend them, or import them from v2 code. The
+  modules v2 may import are listed in `docs/v2/ARCHITECTURE.md`.
+- Solana, Jupiter and CoinGecko dependencies may be added for v2, with pinned
+  versions and one lockfile change at a time.
+- Ownership: Claude owns core (`feat/core`); Codex owns frontend
+  (`feat/frontend`). See `docs/v2/DEVELOPMENT.md`.
+
 ## Stack
 
 Stay inside this stack unless the user approves a change.
