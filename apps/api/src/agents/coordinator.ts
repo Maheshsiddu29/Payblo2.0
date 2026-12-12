@@ -36,6 +36,7 @@ import {
   type JevConfig,
   type JevTransport,
 } from "../intelligence/jev.ts";
+import { candidateHistory, type AgentHistory, type PaymentModelContext, type SettlerEvidence } from "../memory.ts";
 
 export type FreshVerification = "PASSED" | "REJECTED" | "SKIPPED";
 
@@ -89,10 +90,20 @@ export type AuctionInput = {
   deadlineMs: number;
   latencyPaisePerMs: bigint;
   reliability?: ReadonlyMap<string, readonly ReliabilityObservation[]>;
+  /**
+   * Verified memory keyed by lowercase settler, plus minimized payment facts. It only adds facts to
+   * the JEV request. It never adds a candidate or changes eligibility, profile or fallback.
+   */
+  memory?: {
+    agents?: ReadonlyMap<string, AgentHistory>;
+    evidence?: ReadonlyMap<string, SettlerEvidence>;
+    payment?: PaymentModelContext;
+  };
   consumedNonces?: ReadonlySet<string>;
   jev?: { config: JevConfig; transport?: JevTransport };
   readState?: () => Promise<TrustedSnapshot> | TrustedSnapshot;
-  identity?: { call: EthCall; readRegistry: () => Promise<RegistrySnapshot> };
+  /** resolve defaults to the ENS identity gate. Tests inject one; production does not. */
+  identity?: { call: EthCall; readRegistry: () => Promise<RegistrySnapshot>; resolve?: typeof resolveIdentity };
 };
 
 /**
@@ -130,13 +141,13 @@ export async function runAuction(input: AuctionInput): Promise<AuctionDecision> 
   });
 
   const prepared = offers.map(({ offer, agent, latencyMs }) => {
-    const estimate = estimateFailureBps(input.reliability?.get(agent.state.account.toLowerCase()) ?? []);
+    const estimate = estimateFailureBps(input.reliability?.get(agent.state.account.toLowerCase()) ?? [], input.request.now);
     return { offer: sealOffer(offer), agent, latencyMs, estimate };
   });
   const registry = input.identity ? await input.identity.readRegistry() : null;
   const checks = await Promise.all(prepared.map(async (item) => {
     const identityReasons = input.identity
-      ? (await resolveIdentity(strategyName(item.agent), input.identity.call, input.request.now)).reasons
+      ? (await (input.identity.resolve ?? resolveIdentity)(strategyName(item.agent), input.identity.call, input.request.now)).reasons
       : [];
     const membership = registry?.agents.get(item.agent.state.account.toLowerCase());
     const membershipReasons = registry
@@ -161,10 +172,13 @@ export async function runAuction(input: AuctionInput): Promise<AuctionDecision> 
   const ranked = rankQuotes(checks, profile, input.latencyPaisePerMs);
   const rank = { ...ranked, rejected: [...rejected, ...ranked.rejected] };
   const inputStateHash = hashAuctionInputs(input);
-  const closed = closedCandidates(rank, prepared, input.request.now);
-  const modelState = input.jev
-    ? buildModelRequest(input.jev.config.model, input.order.intent.riskPreference, closed)
-    : buildModelRequest("local", input.order.intent.riskPreference, closed);
+  const closed = closedCandidates(rank, prepared, input.request.now, input.memory);
+  const modelState = buildModelRequest(
+    input.jev ? input.jev.config.model : "local",
+    input.order.intent.riskPreference,
+    closed,
+    input.memory?.payment,
+  );
   const decision = await advise(input, profile, rank, inputStateHash, modelState.candidateSetHash, closed, modelState.body, prepared);
   const selected = decision.selectedCandidateId;
   const selectedOk = selected !== null && rank.eligible.some((item) => item.offer.candidateId === selected);
@@ -561,13 +575,21 @@ function emptyFacts(): ModelFacts {
  *   rank - Eligible quotes, best first.
  *   prepared - Quote latency, failure estimate, and bond snapshot from before the model call.
  *   now - Unix time in seconds when the set was closed.
+ *   memory - Optional verified memory. When it holds agents or evidence, every candidate carries
+ *   history, with zero counts for a settler that has none.
  *
  * Returns:
  *   The closed candidate set. Ids are c1, c2, and so on.
  *
  * Errors: None.
  */
-function closedCandidates(rank: RankResult, prepared: readonly PreparedOffer[], now: bigint): ClosedCandidate[] {
+function closedCandidates(
+  rank: RankResult,
+  prepared: readonly PreparedOffer[],
+  now: bigint,
+  memory?: AuctionInput["memory"],
+): ClosedCandidate[] {
+  const withHistory = memory?.agents !== undefined || memory?.evidence !== undefined;
   return rank.eligible.map((item, index) => {
     const source = prepared.find((entry) => entry.offer.candidateId === item.offer.candidateId);
     const age = source && now >= source.offer.quotedAt ? now - source.offer.quotedAt : 0n;
@@ -583,6 +605,14 @@ function closedCandidates(rank: RankResult, prepared: readonly PreparedOffer[], 
       availableCollateralUsdc: source?.agent.state.availableBond ?? 0n,
       reportedFiatLiquidityPaise: source?.agent.state.reportedFiatLiquidity ?? 0n,
       quoteAgeSeconds: age,
+      ...(withHistory
+        ? {
+          history: candidateHistory(
+            memory?.agents?.get(item.offer.signed.quote.settler.toLowerCase()),
+            memory?.evidence?.get(item.offer.signed.quote.settler.toLowerCase()),
+          ),
+        }
+        : {}),
     };
   }).map((candidate) => Object.freeze(candidate));
 }

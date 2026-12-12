@@ -102,6 +102,8 @@ export {
   hcsEvent,
   jevEvent,
   parseModelDraft,
+  normalizePaymentCurrency,
+  readPaymentQuantity,
   payoutEvent,
   postReviewedIntent,
   publicContacts,
@@ -119,6 +121,7 @@ export type { SpeechPrep } from "./payment-draft.ts";
 
 export {
   CONFIRM_WINDOW_SECONDS,
+  CONVERSATION_INTENT,
   HIGH_VALUE_USDC,
   LIVE_PAYOUT_ENABLED,
   VOICE_SILENCE_MS,
@@ -130,6 +133,7 @@ export {
   previewHash,
   reduceVoice,
 } from "./payment-voice.ts";
+export type { ConversationIntent } from "./payment-voice.ts";
 export type { VoiceEvent, VoiceSession, VoiceState as PaymentVoiceState } from "./payment-voice.ts";
 export type {
   CompileInput,

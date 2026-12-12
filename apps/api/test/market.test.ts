@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ProtocolError,
   createLockedOrder,
   type Address,
   type Bytes32,
@@ -28,7 +29,25 @@ import {
   type StrategyConfig,
 } from "../src/agents/settler.ts";
 import { runAuction } from "../src/agents/coordinator.ts";
-import { estimateFailureBps, profileForPreference, rankQuotes, scoreQuote } from "../src/market/auction.ts";
+import {
+  RELIABILITY_HALF_LIFE_SECONDS,
+  estimateFailureBps,
+  profileForPreference,
+  rankQuotes,
+  scoreQuote,
+  type ReliabilityObservation,
+} from "../src/market/auction.ts";
+import { buildModelRequest, type JevTransportRequest } from "../src/intelligence/jev.ts";
+import {
+  assessRecipient,
+  explainRecommendation,
+  explanationText,
+  type AgentHistory,
+  type PaymentContext,
+  type SettlerEvidence,
+} from "../src/memory.ts";
+import { purposeAdvice, recommendationText } from "../src/intelligence/purpose.ts";
+import { assertWithinAuthorization } from "../src/market/live.ts";
 import { checkQuote, type PolicyContext } from "../src/market/policy.ts";
 
 const NOW = 1_700_000_000n;
@@ -229,6 +248,29 @@ function declinesUnsafeOrders(): void {
   const harsh = { ...ALPHA, minMarginBps: 5_000n };
   assert.throws(() => calculateFee(harsh, baseState(ALPHA, 0n), request), (error: unknown) =>
     error instanceof MarketError && error.code === "BELOW_MARGIN");
+}
+
+/**
+ * Confirms the margin floor measures the agent's own compensation, not reimbursed expenses.
+ * A gross fee inflated by provider or operating cost must not pass a floor the strategy fee misses.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If reimbursed costs satisfy the margin floor, or an exact floor is refused.
+ */
+function costsDoNotCountAsMargin(): void {
+  const { request } = fixture();
+  // Alpha's compensation is 10 bps base + 5 bps liquidity + 40 bps risk (200 bps risk * 2x * 10%) = 55 bps.
+  const strict = { ...ALPHA, minMarginBps: 56n };
+  const costly = { ...request, providerCostUsdc: 1_000_000n, operatingCostUsdc: 500_000n };
+  assert.throws(() => calculateFee(strict, baseState(ALPHA, 0n), costly), (error: unknown) =>
+    error instanceof MarketError && error.code === "BELOW_MARGIN");
+  const exact = calculateFee({ ...ALPHA, minMarginBps: 55n }, baseState(ALPHA, 0n), costly);
+  assert.equal(exact.feeUsdc - exact.providerCostUsdc - exact.operatingCostUsdc, 550_000n);
+  assert.equal(exact.feeUsdc, 2_050_000n);
 }
 
 /**
@@ -669,6 +711,7 @@ async function identicalMarketRanksBestPrice(): Promise<void> {
 test("Alpha, Beta, and Gamma quote the same market differently", strategiesQuoteDifferentPrices);
 test("Gamma raises the fee when inventory is scarce", gammaRepricesWithInventory);
 test("agents decline low liquidity, low bond, and low margin", declinesUnsafeOrders);
+test("provider and operating cost pass-throughs do not count toward the margin floor", costsDoNotCountAsMargin);
 test("concurrent quotes use distinct nonces and do not share bond", agentsKeepIndependentState);
 test("a verified outcome releases local exposure", outcomeUpdatesLocalState);
 test("policy rejects invalid, expired, inactive, and replayed quotes", policyRejectsUnsafeQuotes);
@@ -677,3 +720,390 @@ test("one failed agent does not crash the auction", coordinatorSurvivesAFailedAg
 test("failure estimates ignore pending, unknown, and synthetic rows", failureEstimateUsesTrustedTerminals);
 test("quote collection stops at the deadline", quoteCollectionStopsAtDeadline);
 test("identical inputs still give Alpha the best price", identicalMarketRanksBestPrice);
+
+/**
+ * Builds synthetic terminal observations for one settler. Test data only.
+ *
+ * Inputs:
+ *   failures - FINAL_FAILURE rows.
+ *   successes - SUCCESS rows.
+ *   at - Verification time in Unix seconds.
+ *
+ * Returns:
+ *   OBSERVED rows with observedAt.
+ *
+ * Errors: None.
+ */
+function observed(failures: number, successes: number, at: bigint): ReliabilityObservation[] {
+  return [
+    ...Array.from({ length: failures }, () => ({ status: "FINAL_FAILURE" as const, origin: "OBSERVED" as const, observedAt: at })),
+    ...Array.from({ length: successes }, () => ({ status: "SUCCESS" as const, origin: "OBSERVED" as const, observedAt: at })),
+  ];
+}
+
+/**
+ * Wraps observations as settler evidence.
+ *
+ * Inputs:
+ *   observations - Terminal rows.
+ *   pending - PAYING orders.
+ *   unknown - RECONCILING orders.
+ *
+ * Returns:
+ *   Evidence with the terminal sample count.
+ *
+ * Errors: None.
+ */
+function evidenceOf(observations: ReliabilityObservation[], pending = 0, unknown = 0): SettlerEvidence {
+  return { observations, terminalSamples: observations.length, pending, unknown };
+}
+
+/**
+ * Runs a BALANCED auction between Alpha and Beta with the given reliability and memory.
+ *
+ * Inputs:
+ *   reliability - Observations by lowercase account.
+ *   extra - Optional memory and JEV settings.
+ *
+ * Returns:
+ *   The decision and both accounts.
+ *
+ * Errors:
+ *   AssertionError - Never; the auction does not throw.
+ */
+async function balancedAuction(
+  reliability: Map<string, ReliabilityObservation[]>,
+  extra: Partial<Parameters<typeof runAuction>[0]> = {},
+) {
+  const { order, request, policy } = fixture();
+  const alphaAccount = privateKeyToAccount(TEST_KEYS.alpha);
+  const betaAccount = privateKeyToAccount(TEST_KEYS.beta);
+  const decision = await runAuction({
+    order,
+    agents: [makeAgent(ALPHA, alphaAccount.address), makeAgent(BETA, betaAccount.address)],
+    signers: new Map([
+      [alphaAccount.address.toLowerCase(), testSigner(TEST_KEYS.alpha)],
+      [betaAccount.address.toLowerCase(), testSigner(TEST_KEYS.beta)],
+    ]),
+    request,
+    policy,
+    domain: DOMAIN,
+    profile: "BALANCED",
+    deadlineMs: 1_000,
+    latencyPaisePerMs: 0n,
+    reliability,
+    ...extra,
+  });
+  return { decision, alpha: alphaAccount.address.toLowerCase() as Address, beta: betaAccount.address.toLowerCase() as Address };
+}
+
+/**
+ * Confirms recent outcomes weigh more, old ones fade, and untimed rows keep the old estimate.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If weighting changes the untimed estimate or ignores age.
+ */
+function recencyWeightingFadesOldFailures(): void {
+  const untimed = observed(4, 6, 0n).map(({ status, origin }) => ({ status, origin }));
+  assert.equal(estimateFailureBps(untimed, NOW).failureBps, estimateFailureBps(untimed).failureBps);
+  assert.equal(estimateFailureBps(untimed).failureBps, 5n * 10_000n / 30n);
+  const recent = estimateFailureBps(observed(4, 6, NOW), NOW).failureBps;
+  const aged = estimateFailureBps(observed(4, 6, NOW - 2n * RELIABILITY_HALF_LIFE_SECONDS), NOW).failureBps;
+  const expired = estimateFailureBps(observed(4, 6, NOW - 14n * RELIABILITY_HALF_LIFE_SECONDS), NOW);
+  assert.ok(recent > aged);
+  assert.equal(expired.failureBps, 500n);
+  assert.equal(expired.observedSamples, 10n);
+  assert.equal(estimateFailureBps(observed(4, 6, NOW + 100n), NOW).failureBps, recent);
+}
+
+/**
+ * Confirms changing verified reliability changes a BALANCED recommendation and its explanation.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If history does not change the winner, or the explanation misstates it.
+ */
+async function changingReliabilityChangesTheRecommendation(): Promise<void> {
+  const alphaAccount = privateKeyToAccount(TEST_KEYS.alpha).address.toLowerCase();
+  const betaAccount = privateKeyToAccount(TEST_KEYS.beta).address.toLowerCase();
+  const failing = new Map([[alphaAccount, observed(10, 0, NOW - 60n)], [betaAccount, observed(0, 10, NOW - 60n)]]);
+  const { decision, alpha, beta } = await balancedAuction(failing);
+  assert.equal(decision.selectedCandidateId, decision.rank.eligible.find((item) => item.offer.signed.quote.settler.toLowerCase() === beta)?.offer.candidateId);
+  const worsening: AgentHistory = {
+    settlerAddress: alpha,
+    recent: { samples: 5, failures: 5, failureBps: 2400 },
+    earlier: { samples: 5, failures: 0, failureBps: 400 },
+    recentFresh: true,
+    trend: "WORSENING",
+  };
+  const explained = explainRecommendation(decision, "BALANCED", {
+    agents: new Map([[alpha, worsening]]),
+    evidence: new Map([[alpha, evidenceOf(failing.get(alpha)!)], [beta, evidenceOf(failing.get(beta)!, 1, 2)]]),
+    savedPreference: "CONSERVATIVE",
+  });
+  assert.equal(explained.history, "CHANGED_RECOMMENDATION");
+  assert.equal(explained.evidence, "SUFFICIENT");
+  assert.equal(explained.selectedSettler, beta);
+  assert.equal(explained.authorizes, false);
+  const other = explained.alternatives.find((item) => item.eligible && item.settlerAddress === alpha);
+  assert.ok(other && other.eligible);
+  if (other?.eligible) {
+    assert.ok(other.recipientDeltaPaise > 0n);
+    assert.ok(other.failureDeltaBps > 0n);
+    assert.ok(other.reasons.some((reason) => /paise more/.test(reason)));
+    assert.ok(other.reasons.some((reason) => /increased materially/.test(reason)));
+  }
+  assert.ok(explained.reasons.some((reason) => /1 pending and 2 unknown attempts are not counted/.test(reason)));
+  assert.ok(explained.reasons.some((reason) => /saved preference CONSERVATIVE is shown for context/.test(reason)));
+  const text = explanationText(explained, new Map([[alpha, "alpha.payblo.eth"], [beta, "beta.payblo.eth"]]));
+  assert.match(text, /I recommend beta.payblo.eth/);
+  assert.match(text, /alpha.payblo.eth had 5 final failures in its latest 5 attempts, compared with 0/);
+  assert.match(text, /history changed which quote ranked first/);
+  assert.match(text, /Settlement time is not measured/);
+  assert.doesNotMatch(text, /guarantee|delivered/);
+
+  const faded = new Map([[alphaAccount, observed(10, 0, NOW - 14n * RELIABILITY_HALF_LIFE_SECONDS)]]);
+  const later = await balancedAuction(faded);
+  assert.equal(later.decision.rank.selected?.offer.signed.quote.settler.toLowerCase(), alpha);
+  const stillBetter = await balancedAuction(new Map([...faded, [betaAccount, observed(0, 10, NOW - 60n)]]));
+  assert.equal(stillBetter.decision.rank.selected?.offer.signed.quote.settler.toLowerCase(), beta);
+}
+
+/**
+ * Confirms sparse or missing history is disclosed and BEST_PRICE ignores history.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If sparse evidence is reported as sufficient.
+ */
+async function sparseHistoryIsDisclosed(): Promise<void> {
+  const none = await balancedAuction(new Map());
+  const empty = explainRecommendation(none.decision, "BALANCED");
+  assert.equal(empty.history, "NO_VERIFIED_HISTORY");
+  assert.equal(empty.evidence, "INSUFFICIENT");
+  assert.match(explanationText(empty), /No verified settlement history was available/);
+  assert.match(explanationText(empty), /not enough verified history to compare/);
+
+  const sparse = new Map([[none.alpha, observed(1, 2, NOW - 60n)]]);
+  const few = await balancedAuction(sparse);
+  const explained = explainRecommendation(few.decision, "BALANCED", { evidence: new Map([[few.alpha, evidenceOf(sparse.get(few.alpha)!)]]) });
+  assert.equal(explained.evidence, "INSUFFICIENT");
+  assert.notEqual(explained.history, "NO_VERIFIED_HISTORY");
+  assert.equal(explainRecommendation(few.decision, "BEST_PRICE").history, "NOT_USED_BY_PROFILE");
+}
+
+/**
+ * Confirms JEV sees minimized history and payment codes, never an address or recipient, and that
+ * the request is unchanged when no memory is supplied.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If identifiers leak or the memory changes the decision path.
+ */
+async function jevReceivesMinimizedMemory(): Promise<void> {
+  const bodies: string[] = [];
+  const transport = async (request: JevTransportRequest) => {
+    bodies.push(request.body);
+    return { status: 500, body: "" };
+  };
+  const jev = { config: { enabled: true, apiKey: "test-key", model: "jev-latest", timeoutMs: 1_000, endpoint: "https://example.invalid" }, transport };
+  const alphaAccount = privateKeyToAccount(TEST_KEYS.alpha).address.toLowerCase();
+  const plain = await balancedAuction(new Map(), { jev });
+  const withMemory = await balancedAuction(new Map(), {
+    jev,
+    memory: {
+      evidence: new Map([[alphaAccount, evidenceOf(observed(0, 3, NOW - 60n), 0, 1)]]),
+      payment: { savedPreference: "BALANCED", purpose: "EDUCATION", purposePreference: "CONSERVATIVE", recipient: "RECURRING", amount: "UNUSUALLY_LARGE" },
+    },
+  });
+  assert.equal(plain.decision.fallbackReason, "HTTP_500");
+  assert.equal(withMemory.decision.fallbackReason, "HTTP_500");
+  const settlerOf = (decision: typeof plain.decision) =>
+    decision.rank.eligible.find((item) => item.offer.candidateId === decision.selectedCandidateId)?.offer.signed.quote.settler;
+  assert.equal(settlerOf(withMemory.decision), settlerOf(plain.decision));
+  assert.equal(withMemory.decision.selectionMode, plain.decision.selectionMode);
+  const [before, after] = bodies;
+  assert.ok(before && after);
+  assert.doesNotMatch(before, /terminalSamples|payment/);
+  assert.match(after, /"terminalSamples":"?3/);
+  assert.match(after, /"unresolved":"?1/);
+  assert.match(after, /"recipient":"RECURRING"/);
+  assert.match(after, /"amount":"UNUSUALLY_LARGE"/);
+  assert.doesNotMatch(after, /0x[0-9a-fA-F]{40}/);
+  assert.doesNotMatch(after, /test-key|upi/);
+  const closed = { localId: "c1", candidateId: "x", amountInrPaise: 1n, principalUsdc: 1n, feeUsdc: 0n, quoteResponseLatencyMs: null, trustedFailureBps: 500n, observedSamples: 0n, availableCollateralUsdc: 1n, reportedFiatLiquidityPaise: 1n, quoteAgeSeconds: 0n };
+  assert.equal(buildModelRequest("jev-latest", "BALANCED", [closed]).body, buildModelRequest("jev-latest", "BALANCED", [closed], undefined).body);
+}
+
+/**
+ * Confirms recurring recipients need a regular cadence of verified successes.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If irregular or sparse history is called recurring.
+ */
+function recurringRecipientsNeedARegularCadence(): void {
+  const day = 86_400n;
+  const context = (times: bigint[], scope: "ACCOUNT" | "EXACT_RECIPIENT" = "EXACT_RECIPIENT") => ({
+    scope,
+    recentOutcomes: times.map((time) => ({ status: "SUCCESS", terminalSeconds: time.toString() })),
+  }) as unknown as PaymentContext;
+  assert.deepEqual(assessRecipient(context([NOW - 60n * day, NOW - 30n * day, NOW])), { disposition: "RECURRING", successfulPayments: 3, medianIntervalDays: 30 });
+  assert.equal(assessRecipient(context([NOW - 60n * day, NOW - 2n * day, NOW])).disposition, "PREVIOUSLY_PAID");
+  assert.equal(assessRecipient(context([NOW - 30n * day, NOW])).disposition, "PREVIOUSLY_PAID");
+  assert.equal(assessRecipient(context([NOW - 2n, NOW - 1n, NOW])).disposition, "PREVIOUSLY_PAID");
+  assert.equal(assessRecipient(context([])).disposition, "NO_RECIPIENT_HISTORY");
+  assert.equal(assessRecipient(context([NOW], "ACCOUNT")).disposition, "NOT_RECIPIENT_SCOPED");
+}
+
+test("recency weighting fades old failures and keeps untimed estimates", recencyWeightingFadesOldFailures);
+test("changing verified reliability changes a BALANCED recommendation and its explanation", changingReliabilityChangesTheRecommendation);
+test("sparse or missing history is disclosed and BEST_PRICE ignores it", sparseHistoryIsDisclosed);
+test("JEV receives minimized memory without identifiers and fallback is unchanged", jevReceivesMinimizedMemory);
+test("recurring recipients need a regular cadence of verified successes", recurringRecipientsNeedARegularCadence);
+
+/**
+ * Confirms purpose-specific preferences change the advice and the wording, never the selection.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If advice overrides the decision or claims unsupported evidence.
+ */
+async function purposePreferencesShapeAdviceOnly(): Promise<void> {
+  const alphaAccount = privateKeyToAccount(TEST_KEYS.alpha).address.toLowerCase();
+  const betaAccount = privateKeyToAccount(TEST_KEYS.beta).address.toLowerCase();
+  const history = new Map([[alphaAccount, observed(10, 0, NOW - 60n)], [betaAccount, observed(0, 10, NOW - 60n)]]);
+  const { decision, alpha, beta } = await balancedAuction(history);
+  const selectedBefore = decision.selectedCandidateId;
+  const worsening: AgentHistory = {
+    settlerAddress: alpha,
+    recent: { samples: 5, failures: 5, failureBps: 2400 },
+    earlier: { samples: 5, failures: 0, failureBps: 400 },
+    recentFresh: true,
+    trend: "WORSENING",
+  };
+  const explanation = explainRecommendation(decision, "BALANCED", {
+    agents: new Map([[alpha, worsening]]),
+    evidence: new Map([[alpha, evidenceOf(history.get(alpha)!)], [beta, evidenceOf(history.get(beta)!)]]),
+  });
+  const context = {
+    explicitRiskPreference: "BALANCED",
+    purposePreferences: { ANY: "BALANCED", EDUCATION: "CONSERVATIVE", PERSONAL_TRANSFER: "BEST_PRICE" },
+    purposes: { EDUCATION: { successful: 4, failed: 0, lastTerminalSeconds: String(NOW - 60n) } },
+  } as unknown as PaymentContext;
+  const names = new Map([[alpha, "Alpha"], [beta, "Beta"]]);
+
+  const tuition = purposeAdvice({ decision, intentProfile: "BALANCED", purpose: "EDUCATION", purposeSource: "EXPLICIT", context, nowSeconds: NOW });
+  assert.equal(tuition.savedPreference, "CONSERVATIVE");
+  assert.equal(tuition.preferenceScope, "PURPOSE");
+  assert.equal(tuition.advisorySettler, beta);
+  assert.equal(tuition.differsFromSelection, false);
+  assert.deepEqual(tuition.purposeHistory, { successful: 4, failed: 0 });
+  const spoken = recommendationText(explanation, tuition, names);
+  assert.match(spoken, /You chose reliable settlement over price for education payments\./);
+  assert.match(spoken, /Alpha offers a better rate, but its recent reliability has declined\./);
+  assert.match(spoken, /Based on verified history, I recommend Beta\./);
+  assert.doesNotMatch(spoken, /would favor|could not tell/);
+
+  const personal = purposeAdvice({ decision, intentProfile: "BALANCED", purpose: "PERSONAL_TRANSFER", purposeSource: "INFERRED", context, nowSeconds: NOW });
+  assert.equal(personal.savedPreference, "BEST_PRICE");
+  assert.equal(personal.advisorySettler, alpha);
+  assert.equal(personal.differsFromSelection, true);
+  assert.equal(personal.preferenceMatchesIntent, false);
+  assert.equal(personal.authorizes, false);
+  const personalText = recommendationText(explanation, personal, names);
+  assert.match(personalText, /I took this as a personal transfer payment\. Tell me if that is wrong\./);
+  assert.match(personalText, /Your saved preference would favor Alpha\. This payment was authorized as BALANCED, so I did not change it\./);
+  assert.match(personalText, /no verified personal transfer payments/);
+  assert.equal(decision.selectedCandidateId, selectedBefore);
+  assert.equal(decision.executionStatus, "NOT_EXECUTED");
+
+  const unclear = purposeAdvice({ decision, intentProfile: "BALANCED", purpose: "UNKNOWN", purposeSource: null, context, deadlineSeconds: NOW + 600n, nowSeconds: NOW });
+  assert.equal(unclear.preferenceScope, "ACCOUNT");
+  assert.equal(unclear.urgent, true);
+  const unclearText = recommendationText(explanation, unclear, names);
+  assert.match(unclearText, /I could not tell what this payment is for/);
+  assert.match(unclearText, /Settlement time is not measured yet/);
+}
+
+/**
+ * Confirms sparse evidence is admitted in the spoken recommendation.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If the text claims verified history it does not have.
+ */
+async function insufficientEvidenceIsSpokenHonestly(): Promise<void> {
+  const { decision } = await balancedAuction(new Map());
+  const explanation = explainRecommendation(decision, "BALANCED");
+  const advice = purposeAdvice({ decision, intentProfile: "BALANCED", purpose: "EDUCATION", purposeSource: "USER_CONFIRMED", context: null, nowSeconds: NOW });
+  assert.equal(advice.savedPreference, null);
+  const text = recommendationText(explanation, advice);
+  assert.doesNotMatch(text, /Based on verified history|You chose|declined/);
+  assert.match(text, /not enough verified history to compare reliability/);
+  assert.match(text, /no verified education payments/);
+  assert.match(text, /advice only/);
+}
+
+test("purpose preferences shape advice and wording but never the selection", purposePreferencesShapeAdviceOnly);
+test("insufficient evidence is stated honestly in the spoken recommendation", insufficientEvidenceIsSpokenHonestly);
+
+/**
+ * Confirms the selected signed quote must stay inside every authorized limit and the risk profile.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - If a selection outside the authorization is accepted.
+ */
+async function selectionStaysWithinAuthorization(): Promise<void> {
+  const alphaAccount = privateKeyToAccount(TEST_KEYS.alpha).address.toLowerCase();
+  const betaAccount = privateKeyToAccount(TEST_KEYS.beta).address.toLowerCase();
+  const { decision } = await balancedAuction(new Map());
+  const { order } = fixture();
+  assert.notEqual(decision.selectedCandidateId, null);
+  assertWithinAuthorization(decision, order);
+  const selected = decision.rank.eligible.find((item) => item.offer.candidateId === decision.selectedCandidateId)!;
+  const quote = selected.offer.signed.quote;
+  assert.throws(() => assertWithinAuthorization(decision, { ...order, intent: { ...order.intent, maxFeeUsdc: quote.feeUsdc - 1n } }), ProtocolError);
+  assert.throws(() => assertWithinAuthorization(decision, { ...order, intent: { ...order.intent, minInrPaise: quote.amountInrPaise + 1n } }), ProtocolError);
+  assert.throws(() => assertWithinAuthorization(decision, { ...order, intent: { ...order.intent, maxDebitUsdc: quote.principalUsdc + quote.feeUsdc - 1n } }), ProtocolError);
+  assert.throws(() => assertWithinAuthorization(decision, { ...order, intent: { ...order.intent, deadline: quote.expiry - 1n } }), /does not match the authorized order/);
+  assert.throws(() => assertWithinAuthorization(decision, { ...order, attempt: 1n }), /does not match the authorized order/);
+
+  const risky = new Map([[alphaAccount, observed(3, 7, NOW - 60n)], [betaAccount, observed(3, 7, NOW - 60n)]]);
+  const balanced = await balancedAuction(risky);
+  assertWithinAuthorization(balanced.decision, order);
+  assert.throws(
+    () => assertWithinAuthorization(balanced.decision, { ...order, intent: { ...order.intent, riskPreference: "CONSERVATIVE" } }),
+    /exceeds the authorized risk profile/,
+  );
+  const abstained = { ...decision, selectedCandidateId: null };
+  assertWithinAuthorization(abstained, { ...order, intent: { ...order.intent, maxFeeUsdc: 0n } });
+}
+
+test("a signed selection must stay within the authorized fee, debit, minimum, deadline and risk", selectionStaysWithinAuthorization);

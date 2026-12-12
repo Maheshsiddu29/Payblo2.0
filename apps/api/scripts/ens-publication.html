@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payblo ENS publication</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { margin: 0; background: light-dark(#f4f6f8,#101319); color: light-dark(#1a2636,#ebeff6); }
+  main { max-width: 56rem; margin: auto; padding: 2rem 1.2rem 3rem; }
+  h1 { font-size: clamp(1.7rem, 4vw, 2.4rem); margin: 0 0 .35rem; }
+  h2 { font-size: 1.15rem; margin: 0 0 .6rem; }
+  section { background: light-dark(#fff,#191e27); border: 1px solid light-dark(#d9e0e7,#343d4c); border-radius: .7rem; padding: 1rem; margin-top: 1rem; }
+  p { margin: .5rem 0; }
+  button { font: inherit; border: 1px solid light-dark(#163c80,#86afff); background: light-dark(#e7efff,#242e43); color: inherit; padding: .45rem .8rem; border-radius: .35rem; cursor: pointer; margin-top: .45rem; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, a:focus-visible, input:focus-visible, summary:focus-visible { outline: 3px solid #3885ff; outline-offset: 2px; }
+  a { color: light-dark(#124ca3,#9abfff); overflow-wrap: anywhere; }
+  input { font: inherit; max-width: 100%; width: 24rem; box-sizing: border-box; padding: .35rem; }
+  dt { font-weight: 650; }
+  dd { margin: 0 0 .55rem; overflow-wrap: anywhere; }
+  code, pre, dd { font-family: ui-monospace, monospace; font-size: .9rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .55rem 0; }
+  summary { cursor: pointer; }
+  .status { min-height: 1.5rem; }
+</style>
+<main>
+  <h1>Payblo ENS publication</h1>
+  <p>Ethereum Sepolia · Chain ID 11155111 · DEMO-04A</p>
+  <p>Review and confirm each transaction in MetaMask. Every receipt is checked on two independent Sepolia RPCs before the next transaction opens.</p>
+
+  <section aria-labelledby="wallet-title">
+    <h2 id="wallet-title">Wallet</h2>
+    <p>Required account <code id="owner"></code></p>
+    <button id="connect" type="button">Connect MetaMask</button>
+    <p id="wallet" class="status" role="status">Select Sepolia and the owner account in MetaMask.</p>
+  </section>
+
+  <section aria-labelledby="transaction-title">
+    <h2 id="transaction-title">Publication</h2>
+    <p id="progress"></p>
+    <p id="status" class="status" role="status"></p>
+    <button id="preflight" type="button" disabled>Review next transaction</button>
+    <div id="review" hidden>
+      <dl id="details"></dl>
+      <details open><summary>Record changes</summary><pre id="records"></pre></details>
+      <details><summary>Exact transaction calldata</summary><pre id="calldata"></pre></details>
+      <p>In MetaMask, pay the network fee from the owner account in Sepolia ETH. Compare the transaction details below with the wallet's direct resolver call. Reject any smart-account upgrade, account authorization, sponsored fee, bundled call, or change to the reviewed fields.</p>
+      <button id="sign" type="button" disabled>Open MetaMask confirmation</button>
+    </div>
+    <div id="pending" hidden>
+      <p id="pending-text"></p>
+      <a id="pending-link" target="_blank" rel="noopener noreferrer" hidden>View pending transaction on Sepolia Etherscan</a>
+      <form id="recovery" hidden>
+        <label for="hash">Original transaction hash from MetaMask activity</label>
+        <input id="hash" name="hash" pattern="0x[0-9a-fA-F]{64}" required autocomplete="off" spellcheck="false">
+        <button type="submit">Verify this transaction</button>
+      </form>
+      <button id="check" type="button" hidden>Check receipt again</button>
+    </div>
+  </section>
+
+  <section id="results" aria-labelledby="results-title" hidden>
+    <h2 id="results-title">Verified publication results</h2>
+    <div id="receipts"></div>
+    <details><summary>Published values and live identity results</summary><pre id="report"></pre></details>
+    <button id="download" type="button" hidden>Download final JSON report</button>
+  </section>
+</main>
+
+<script nonce="__NONCE__">
+"use strict";
+
+const requiredAddress = "0x3a0428c3eb806dbc2bb1816526c4374055013648";
+const requiredChain = "0xaa36a7";
+const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map((element) => [element.id, element]));
+let provider;
+let state;
+let review;
+let connected = false;
+let working = false;
+let walletOpen = false;
+let timer;
+
+/**
+ * Calls the loopback publication server and reports request failures.
+ * Inputs: path - Local endpoint. data - Optional JSON body for a POST.
+ * Returns: Parsed local response.
+ * Errors: Error - Local request failed.
+ */
+async function api(path, data) {
+  const response = await fetch(path, data === undefined ? {} : {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Local publication check failed.");
+  return result;
+}
+
+/**
+ * Checks the active MetaMask account and current chain.
+ * Inputs: None.
+ * Returns: Whether the active account matches on Sepolia.
+ * Errors: Error - MetaMask request failed.
+ */
+async function checkWallet() {
+  const [accounts, chainId] = await Promise.all([
+    provider.request({ method: "eth_accounts" }),
+    provider.request({ method: "eth_chainId" }),
+  ]);
+  connected = accounts[0]?.toLowerCase() === requiredAddress && chainId === requiredChain;
+  ui.wallet.textContent = connected
+    ? "Verified owner account on Ethereum Sepolia."
+    : "Select the required owner account on Ethereum Sepolia. Current account: " +
+      (accounts[0] || "unconnected") + ". Chain: " + (chainId ? String(BigInt(chainId)) : "unavailable") + ".";
+  return connected;
+}
+
+/**
+ * Enables actions only in the matching wallet and journal state.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None.
+ */
+function buttons() {
+  const available = connected && state && !state.pending && state.receipts.length < state.names.length;
+  ui.connect.disabled = working;
+  ui.preflight.disabled = working || !available;
+  ui.sign.disabled = working || !available || !review || Date.now() >= review.until;
+  ui.check.disabled = working;
+}
+
+/**
+ * Reads and presents the saved progress, pending receipt, and verified results.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: Error - Local journal read failed.
+ */
+async function refresh() {
+  state = await api("/state");
+  ui.owner.textContent = state.owner;
+  const next = state.names[state.receipts.length];
+  const stopped = state.pending?.stopped;
+  ui.progress.textContent = stopped ? "Publication stopped at " + next
+    : next ? "Transaction " + (state.receipts.length + 1) + " of " + state.names.length + " · " + next
+      : "All three publications verified.";
+  ui.pending.hidden = !state.pending;
+  ui.preflight.hidden = Boolean(stopped);
+  ui.recovery.hidden = !state.pending || Boolean(state.pending.hash) || walletOpen;
+  ui.check.hidden = !state.pending?.hash || Boolean(stopped);
+  ui["pending-link"].hidden = !state.pending?.hash;
+  if (state.pending?.hash) {
+    ui["pending-link"].href = "https://sepolia.etherscan.io/tx/" + state.pending.hash;
+    ui["pending-link"].textContent = stopped ? "View mined transaction on Sepolia Etherscan" : "View pending transaction on Sepolia Etherscan";
+  }
+  if (stopped) {
+    ui.status.textContent = next + " mined. MetaMask used an EIP-7702 smart-account transaction outside the approval.";
+    ui["pending-text"].textContent = "Confirmed on both Sepolia RPCs at block " + stopped.block + ". Fee " +
+      stopped.actualFeeEth + " Sepolia ETH. Further publication requires a fresh approval.";
+  } else if (state.pending) {
+    ui["pending-text"].textContent = state.pending.hash
+      ? "Checking the receipt, transaction fields and live identity on both Sepolia RPCs."
+      : "A MetaMask request is open or its outcome is unknown. Wait for MetaMask or recover the original hash from its activity.";
+  }
+  ui.results.hidden = state.receipts.length === 0;
+  ui.receipts.replaceChildren();
+  for (const item of state.receipts) {
+    const row = document.createElement("p");
+    const link = document.createElement("a");
+    link.href = item.etherscan;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = item.hash;
+    row.append(item.ensName + " · " + item.actualFeeEth + " Sepolia ETH · ", link);
+    if (item.transactionNote) {
+      const note = document.createElement("small");
+      note.textContent = " " + item.transactionNote;
+      row.append(note);
+    }
+    ui.receipts.append(row);
+  }
+  ui.report.textContent = JSON.stringify({ approvalSha256: state.approvalSha256,
+    receipts: state.receipts, identities: state.identities }, null, 2);
+  ui.download.hidden = Boolean(next);
+  buttons();
+}
+
+/**
+ * Updates the wallet status after a chain or account change.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None. The page displays wallet failures.
+ */
+async function walletChanged() {
+  try {
+    if (!await checkWallet()) {
+      review = undefined;
+      ui.review.hidden = true;
+    }
+  } catch {
+    connected = false;
+    ui.wallet.textContent = "MetaMask did not return an active owner account on Sepolia.";
+  }
+  buttons();
+}
+
+/**
+ * Connects the injected MetaMask provider with the user's wallet permission.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None. A refused connection stays disconnected.
+ */
+async function connect() {
+  const selected = provider || window.ethereum?.providers?.find((wallet) => wallet.isMetaMask)
+    || (window.ethereum?.isMetaMask ? window.ethereum : undefined);
+  if (!selected) {
+    ui.wallet.textContent = "Open this page in the Chrome profile that has MetaMask.";
+    return;
+  }
+  working = true;
+  buttons();
+  try {
+    if (!provider) provider = selected;
+    provider.removeListener?.("accountsChanged", walletChanged);
+    provider.removeListener?.("chainChanged", walletChanged);
+    provider.on?.("accountsChanged", walletChanged);
+    provider.on?.("chainChanged", walletChanged);
+    await provider.request({ method: "eth_requestAccounts" });
+    await checkWallet();
+  } catch (error) {
+    connected = false;
+    ui.wallet.textContent = error.code === 4001 ? "Wallet connection declined." : "MetaMask connection failed.";
+  } finally {
+    working = false;
+    buttons();
+  }
+}
+
+/**
+ * Receives wallet announcements and prefers the MetaMask provider.
+ * Inputs: event - EIP-6963 wallet announcement.
+ * Returns: None.
+ * Errors: None.
+ */
+function announce(event) {
+  if (!provider && event.detail?.info?.rdns === "io.metamask" && event.detail.provider?.isMetaMask) provider = event.detail.provider;
+}
+
+/**
+ * Obtains a fresh review and displays the exact fields used in MetaMask.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None. A preflight failure stops the page before the wallet prompt.
+ */
+async function preflight() {
+  working = true;
+  review = undefined;
+  ui.review.hidden = true;
+  ui.status.textContent = "Checking the approved package, live resolver, bindings, gas and collateral…";
+  buttons();
+  try {
+    if (!await checkWallet()) throw new Error("Reconnect the verified owner on Sepolia.");
+    const result = await api("/prepare", {});
+    review = result.review;
+    const { tx } = review;
+    const lines = [
+      ["ENS name", result.name], ["From", tx.from], ["Destination", tx.to],
+      ["Call", "multicall(bytes[])"], ["Transaction format", "Direct EIP-1559 (type 2)"], ["Native value", "0 Sepolia ETH"],
+      ["Nonce", String(BigInt(tx.nonce))], ["Gas estimates (PublicNode / ethPandaOps)", review.gasEstimates.join(" / ")],
+      ["Gas limit", String(BigInt(tx.gas))],
+      ["Max fee per gas (Gwei)", String(Number(BigInt(tx.maxFeePerGas)) / 1e9)],
+      ["Max priority fee per gas (Gwei)", String(Number(BigInt(tx.maxPriorityFeePerGas)) / 1e9)],
+      ["Worst-case transaction fee (Sepolia ETH)", review.worstFeeEth],
+      ["Worst-case total including remaining batches (Sepolia ETH)", review.totalWorstFeeEth],
+      ["Sepolia blocks (PublicNode / ethPandaOps)", review.blocks.join(" / ")],
+      ["Open confirmation by", new Date(review.until).toLocaleTimeString()],
+    ];
+    ui.details.replaceChildren();
+    for (const [label, value] of lines) {
+      const title = document.createElement("dt");
+      const item = document.createElement("dd");
+      title.textContent = label;
+      item.textContent = value;
+      ui.details.append(title, item);
+    }
+    ui.records.textContent = Object.entries(result.records).map(([key, value]) => key + "\n(empty) → " + value).join("\n\n");
+    ui.calldata.textContent = tx.data;
+    ui.review.hidden = false;
+    ui.status.textContent = "Preflight passed. Review the transaction before opening MetaMask.";
+  } catch (error) {
+    ui.status.textContent = error.message;
+  } finally {
+    working = false;
+    buttons();
+  }
+}
+
+/**
+ * Opens MetaMask for one reviewed transaction and persists its response.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None. An unknown result leaves the pending request locked.
+ */
+async function sign() {
+  const selected = review;
+  if (working || !selected) return;
+  working = true;
+  let attempted = false;
+  let armed = false;
+  buttons();
+  try {
+    if (!await checkWallet()) throw new Error("Select the verified owner and Sepolia before opening MetaMask.");
+    const { tx } = await api("/arm", { id: selected.id });
+    armed = true;
+    if (!await checkWallet()) throw new Error("Wallet changed while preparing the confirmation.");
+    walletOpen = true;
+    ui.status.textContent = "Compare the direct resolver call in MetaMask. Reject any prompt to use a smart-account or sponsored route.";
+    attempted = true;
+    const hash = await provider.request({ method: "eth_sendTransaction", params: [tx] });
+    await api("/result", { id: selected.id, hash });
+    ui.status.textContent = "Transaction hash recorded. Waiting for a verified receipt.";
+  } catch (error) {
+    if (armed && (!attempted || error.code === 4001)) {
+      await api("/result", { id: selected.id, rejected: true }).catch((reason) => {
+        ui.status.textContent = reason.message;
+      });
+    }
+    ui.status.textContent = error.code === 4001 ? "MetaMask confirmation declined." : (attempted
+      ? "Wallet outcome needs checking. Use the original hash from MetaMask activity."
+      : error.message);
+  } finally {
+    review = undefined;
+    ui.review.hidden = true;
+    walletOpen = false;
+    working = false;
+    await refresh();
+    if (state.pending?.hash) void checkReceipt();
+  }
+}
+
+/**
+ * Polls the recorded hash with read-only checks and stops when verified or errored.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None. Verification errors are visible and leave the journal pending.
+ */
+async function checkReceipt() {
+  clearTimeout(timer);
+  if (working || !state?.pending?.hash || state.pending.stopped) return;
+  working = true;
+  buttons();
+  try {
+    const { verified } = await api("/verify", {});
+    await refresh();
+    if (state.pending?.stopped) return;
+    if (verified) {
+      ui.status.textContent = state.receipts.length === state.names.length
+        ? "Receipts and all three live identities verified."
+        : "Receipt and live identity verified. Review the next transaction when ready.";
+    } else {
+      ui.status.textContent = "Waiting for both Sepolia RPCs to confirm the receipt.";
+      timer = setTimeout(checkReceipt, 5_000);
+    }
+  } catch (error) {
+    ui.status.textContent = error.message;
+    ui["pending-text"].textContent = "The current transaction remains locked. Check the recorded transaction before proceeding.";
+  } finally {
+    working = false;
+    buttons();
+  }
+}
+
+/**
+ * Records an original wallet hash when the MetaMask request outcome was interrupted.
+ * Inputs: event - Recovery form submission.
+ * Returns: None.
+ * Errors: None. Recovery failures are visible and keep the pending request locked.
+ */
+async function recover(event) {
+  event.preventDefault();
+  try {
+    await api("/result", { id: state.pending.review.id, hash: ui.hash.value.trim() });
+    await refresh();
+    void checkReceipt();
+  } catch (error) {
+    ui.status.textContent = error.message;
+  }
+}
+
+/**
+ * Downloads the verified journal report locally.
+ * Inputs: None.
+ * Returns: None.
+ * Errors: None.
+ */
+function download() {
+  const blob = new Blob([ui.report.textContent], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "payblo-demo04a-verified-publication.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
+window.addEventListener("eip6963:announceProvider", announce);
+window.dispatchEvent(new Event("eip6963:requestProvider"));
+ui.connect.addEventListener("click", connect);
+ui.preflight.addEventListener("click", preflight);
+ui.sign.addEventListener("click", sign);
+ui.check.addEventListener("click", checkReceipt);
+ui.recovery.addEventListener("submit", recover);
+ui.download.addEventListener("click", download);
+refresh().then(checkReceipt).catch((error) => { ui.status.textContent = error.message; });
+</script>
+</html>

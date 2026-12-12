@@ -19,7 +19,7 @@ import {
   ETH_REGISTRY,
   HEDERA_CHAIN_ID,
   NO_EXPIRY,
-  UNIVERSAL_RESOLVER,
+  ENSV2_RESOLVER,
   prepareRecordPlan,
   resolveIdentity,
   type EthCall,
@@ -86,7 +86,7 @@ function scripted(texts: Record<string, string>, parentExpiry = PARENT_EXPIRY, f
       return word(id === payblo ? parentExpiry : NO_EXPIRY);
     }
     if (selector === SELECTOR.roles) return word(true);
-    if (selector === SELECTOR.resolve && to.toLowerCase() === UNIVERSAL_RESOLVER.toLowerCase()) {
+    if (selector === SELECTOR.resolve && to.toLowerCase() === ENSV2_RESOLVER.toLowerCase()) {
       const [, inner] = decodeAbiParameters([{ type: "bytes" }, { type: "bytes" }], `0x${data.slice(10)}` as Hex);
       const [, key] = decodeAbiParameters([{ type: "bytes32" }, { type: "string" }], `0x${inner.slice(10)}` as Hex);
       const text = texts[key] ?? "";
@@ -234,6 +234,30 @@ test("an expired parent name is rejected", async () => {
 test("an RPC failure does not become a successful identity", async () => {
   const identity = await resolveIdentity(ALPHA.ensName, scripted({}, PARENT_EXPIRY, true), NOW);
   assert.ok(identity.reasons.includes("RPC_FAILURE"));
+});
+
+test("the ENSv2 resolver distinguishes an absent route from transport failure", async () => {
+  const good = scripted(await validTexts());
+  const missing = await resolveIdentity("ALPHA.payblo.eth", (to, data) => {
+    if (to.toLowerCase() === ENSV2_RESOLVER.toLowerCase()) {
+      const revert = "0x77209fe8" + encodeAbiParameters([{ type: "bytes" }], ["0x00"]).slice(2);
+      throw Object.assign(new Error("RPC call reverted"), { code: 3, data: revert });
+    }
+    return good(to, data);
+  }, NOW);
+  assert.deepEqual(missing.reasons, ["NO_RESOLVER"]);
+});
+
+test("valid signed texts from a different on-chain resolver cannot admit an identity", async () => {
+  const good = scripted(await validTexts());
+  const result = await resolveIdentity(ALPHA.ensName, async (to, data) => {
+    const raw = await good(to, data);
+    if (to.toLowerCase() !== ENSV2_RESOLVER.toLowerCase()) return raw;
+    return encodeAbiParameters([{ type: "bytes" }, { type: "address" }], [
+      decodeAbiParameters([{ type: "bytes" }, { type: "address" }], raw)[0], ACCOUNT,
+    ]);
+  }, NOW);
+  assert.deepEqual(result.reasons, ["RESOLVER_MISMATCH"]);
 });
 
 test("live auction admission accepts a verified identity and rejects an inactive registry row", async () => {

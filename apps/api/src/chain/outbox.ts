@@ -7,12 +7,9 @@ import { type Bytes32, parseBytes32 } from "@payblo/shared";
  * such as a redacted HCS decision receipt.
  *
  * This module is transport bookkeeping only: enqueue, claim, and record the
- * outcome. It does not submit anything to Hedera Consensus Service. No topic
- * id, operator account, or Hedera SDK is configured yet (G0 is unverified),
- * so the actual publish call stays unbuilt rather than pretending to send
- * somewhere real. server.ts therefore does not register a PUBLISH_RECEIPT
- * job handler yet; the handler that eventually claims a row and submits it
- * is EX02 live transport work, not this change.
+ * outcome. Submitting to Hedera Consensus Service is chain/hcs.ts, which
+ * server.ts registers as the PUBLISH_RECEIPT handler only when an HCS
+ * operator and topic are configured.
  */
 
 /** One row of the outbox table. */
@@ -282,6 +279,54 @@ export async function markReceiptFailed(
   await client.query(
     `UPDATE outbox
         SET attempts_made = attempts_made + 1, last_error = $2, updated_at = now()
+      WHERE outbox_id = $1::bigint`,
+    [outboxId, trimmed],
+  );
+}
+
+/**
+ * Reads one outbox message by its receipt id.
+ *
+ * Inputs:
+ *   client - Pool or transaction client.
+ *   receiptId - Receipt id the message was queued under.
+ *
+ * Returns:
+ *   The message, or null when none was queued.
+ *
+ * Errors:
+ *   DatabaseError - If the query fails.
+ */
+export async function readReceipt(client: Pool | PoolClient, receiptId: Bytes32): Promise<OutboxMessage | null> {
+  const result = await client.query<OutboxRow>(`SELECT ${OUTBOX_COLUMNS} FROM outbox WHERE receipt_id = $1`, [receiptId]);
+  const row = result.rows[0];
+  return row === undefined ? null : rowToMessage(row);
+}
+
+/**
+ * Gives up on a message after repeated publish failures, so one poisoned
+ * row cannot be retried forever. It stays in the table, FAILED, with its
+ * last error, for an operator to inspect; nothing deletes it.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   outboxId - Row to give up on.
+ *   reason - Last failure, truncated like markReceiptFailed's.
+ *
+ * Returns: nothing.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function markReceiptAbandoned(
+  client: Pool | PoolClient,
+  outboxId: string,
+  reason: string,
+): Promise<void> {
+  const trimmed =
+    reason.length > MAX_ERROR_LENGTH ? `${reason.slice(0, MAX_ERROR_LENGTH)}…` : reason;
+  await client.query(
+    `UPDATE outbox
+        SET state = 'FAILED', attempts_made = attempts_made + 1, last_error = $2, updated_at = now()
       WHERE outbox_id = $1::bigint`,
     [outboxId, trimmed],
   );

@@ -10,7 +10,8 @@
     "dev:api": "pnpm --filter @payblo/api dev",
     "dev:web": "pnpm --filter @payblo/web dev",
     "build": "pnpm --filter @payblo/api build && pnpm --filter @payblo/web build && pnpm --filter @payblo/shared build",
-    "test": "pnpm --filter @payblo/api test && pnpm --filter @payblo/shared test",
+    "test": "pnpm --filter @payblo/api test && pnpm --filter @payblo/shared test && pnpm --filter @payblo/web test",
+    "verify:financial": "pnpm --filter @payblo/api verify:financial",
     "typecheck": "pnpm --filter @payblo/api typecheck && pnpm --filter @payblo/web typecheck && pnpm --filter @payblo/shared typecheck",
     "contracts:build": "forge build --root contracts",
     "contracts:test": "forge test --root contracts"

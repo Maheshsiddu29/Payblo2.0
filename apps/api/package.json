@@ -14,7 +14,12 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts",
     "smoke:jev": "node src/intelligence/smoke.ts",
-    "smoke:hcs": "node src/integrations/hcs.ts"
+    "smoke:hcs": "node src/integrations/hcs.ts",
+    "smoke:elevenlabs": "node src/voice/smoke.ts",
+    "preflight": "node src/preflight.ts",
+    "test:e2e": "node --test test/e2e/*.test.ts",
+    "verify:financial": "pnpm --filter @payblo/shared build && node scripts/verify-financial.ts",
+    "swap:testnet": "node src/dex/swap-cli.ts"
   },
   "dependencies": {
     "@hiero-ledger/sdk": "2.91.0",

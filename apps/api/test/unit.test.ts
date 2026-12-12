@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { ProtocolError } from "@payblo/shared";
+import { ProtocolError, recipientCommitment } from "@payblo/shared";
 import { buildApp } from "../src/app.ts";
-import { loadPersistenceConfig, tokenDigest } from "../src/config.ts";
+import { loadHcsConfig, loadPayoutConfig, loadPersistenceConfig, tokenDigest } from "../src/config.ts";
 import { RateLimiter, authenticate } from "../src/auth.ts";
 import { createPool } from "../src/db.ts";
-import { openRecipient, requestDigest, sealRecipient } from "../src/intents.ts";
+import { openBoundRecipient, openRecipient, requestDigest, sealRecipient } from "../src/intents.ts";
 import type { IntentRequest } from "../src/intents.ts";
 import { redactError } from "../src/jobs.ts";
 
@@ -373,3 +373,82 @@ test(
 );
 test("an unsafe schema name is refused before connecting", createPoolRejectsUnsafeSearchPath);
 test("a generated recipient salt is 32 bytes", saltIsThirtyTwoBytes);
+
+test("recipient commitment rejects authenticated ciphertext copied from another intent", () => {
+  const key = Buffer.from(KEY_HEX, "hex");
+  const intentId = `0x${"ab".repeat(32)}` as const;
+  const salt = `0x${"cd".repeat(32)}` as const;
+  const commitment = recipientCommitment(intentId, "payee@upi", salt);
+  const sealed = sealRecipient(key, "payee@upi", salt);
+  assert.equal(openBoundRecipient(key, sealed, intentId, commitment), "payee@upi");
+  const other = sealRecipient(key, "different@upi", salt);
+  assert.throws(() => openBoundRecipient(key, other, intentId, commitment), /Recipient binding verification failed/);
+  assert.throws(() => openBoundRecipient(key, sealed, `0x${"ef".repeat(32)}`, commitment), /Recipient binding verification failed/);
+  assert.throws(() => openBoundRecipient(key, { ...sealed, salt: `0x${"01".repeat(32)}` }, intentId, commitment), /Recipient binding verification failed/);
+  assert.throws(() => openBoundRecipient(Buffer.alloc(32, 99), sealed, intentId, commitment), /Recipient binding verification failed/);
+});
+
+const COORDINATOR_KEY = "aa".repeat(32);
+const ATTESTOR_KEY = "bb".repeat(32);
+
+test("payout settings are absent when nothing is set", () => {
+  assert.equal(loadPayoutConfig({}), null);
+});
+
+test("runtime payout settings reject simulator mode even with valid credentials", () => {
+  assert.throws(() => loadPayoutConfig({
+    COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY, ATTESTOR_PRIVATE_KEY: ATTESTOR_KEY,
+    CASHFREE_MODE: "simulator", CASHFREE_BASE_URL: "https://sandbox.cashfree.com",
+    CASHFREE_CLIENT_ID: "fixture", CASHFREE_CLIENT_SECRET: "fixture",
+  }), /CASHFREE_MODE must be "sandbox"/);
+});
+
+test("payout settings in sandbox mode require every Cashfree credential", () => {
+  assert.throws(
+    () =>
+      loadPayoutConfig({
+        COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+        ATTESTOR_PRIVATE_KEY: ATTESTOR_KEY,
+        CASHFREE_MODE: "sandbox",
+        CASHFREE_BASE_URL: "https://sandbox.cashfree.com",
+      }),
+    /CASHFREE_CLIENT_ID/,
+  );
+});
+
+test("payout settings refuse the same key for coordinator and attestor", () => {
+  assert.throws(
+    () =>
+      loadPayoutConfig({
+        COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+        ATTESTOR_PRIVATE_KEY: `0x${COORDINATOR_KEY.toUpperCase()}`,
+        CASHFREE_MODE: "simulator",
+      }),
+    /must be different keys/,
+  );
+});
+
+test("payout settings refuse an unknown CASHFREE_MODE", () => {
+  assert.throws(
+    () =>
+      loadPayoutConfig({
+        COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+        ATTESTOR_PRIVATE_KEY: ATTESTOR_KEY,
+        CASHFREE_MODE: "live",
+      }),
+    /CASHFREE_MODE/,
+  );
+});
+
+test("HCS settings are absent when nothing is set, and refuse malformed ids", () => {
+  assert.equal(loadHcsConfig({}), null);
+  assert.throws(
+    () => loadHcsConfig({ HEDERA_OPERATOR_ID: "12345", HEDERA_OPERATOR_KEY: "k", HCS_TOPIC_ID: "0.0.1" }),
+    /HEDERA_OPERATOR_ID/,
+  );
+  assert.throws(() => loadHcsConfig({ HEDERA_OPERATOR_ID: "0.0.1" }), /HEDERA_OPERATOR_KEY/);
+  assert.deepEqual(
+    loadHcsConfig({ HEDERA_OPERATOR_ID: "0.0.1", HEDERA_OPERATOR_KEY: "k", HCS_TOPIC_ID: "0.0.2" }),
+    { operatorId: "0.0.1", operatorKey: "k", topicId: "0.0.2" },
+  );
+});

@@ -137,6 +137,8 @@ const SWAP_ROUTER_V1_ABI = [
  *   amountIn - Input in tokenIn native units. WHBAR uses 8 decimals.
  *   feeTier - Pool fee tier to route through. No other tier is substituted.
  *
+ *   blockNumber - Optional block for comparing quotes against the same pool state.
+ *
  * Returns:
  *   A quote stamped with the time it was read.
  *
@@ -152,6 +154,7 @@ export async function quoteExactInputSingle(
   tokenOut: Address,
   amountIn: bigint,
   feeTier: number,
+  blockNumber?: bigint,
 ): Promise<SwapQuote> {
   if (amountIn <= 0n) {
     throw new ProtocolError(ProtocolCode.BUDGET_EXCEEDED, "amountIn must be positive");
@@ -161,6 +164,7 @@ export async function quoteExactInputSingle(
     address: SAUCERSWAP_TESTNET.quoterV2,
     abi: QUOTER_V2_ABI,
     functionName: "quoteExactInputSingle",
+    blockNumber,
     args: [
       {
         tokenIn: parseAddress(tokenIn),

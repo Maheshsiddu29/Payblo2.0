@@ -12,6 +12,11 @@ import {
   markReceiptPublished,
   payloadDigestOf,
 } from "../src/chain/outbox.ts";
+import {
+  type HcsTransport,
+  MAX_PUBLISH_ATTEMPTS,
+  publishPendingReceipts,
+} from "../src/chain/hcs.ts";
 
 const testDatabaseUrl = (process.env.TEST_DATABASE_URL ?? "").trim();
 
@@ -176,6 +181,65 @@ describe(
       assert.equal(stillPending!.receiptId, receiptId);
       assert.equal(stillPending!.attemptsMade, 1);
       assert.equal(stillPending!.lastError, "HCS transport is not configured");
+    });
+    it("publishes pending receipts to HCS and records where each landed", async () => {
+      const receiptId = freshReceiptId();
+      await enqueueReceipt(pool, "hcs-decisions", receiptId, { mode: "DETERMINISTIC" });
+      const submitted: string[] = [];
+      const transport: HcsTransport = {
+        submit: async (message) => {
+          submitted.push(message);
+          return { topicId: "0.0.5005", sequenceNumber: "7", transactionId: "0.0.42@1.2" };
+        },
+      };
+
+      const result = await publishPendingReceipts(pool, transport);
+      assert.deepEqual(result, { published: 1, failed: 0 });
+
+      // The message carries the receipt id, so a resend after a crash is a
+      // duplicate a reader can drop.
+      const sent = JSON.parse(submitted[0]!) as { receiptId: string; payloadDigest: string };
+      assert.equal(sent.receiptId, receiptId);
+      assert.equal(sent.payloadDigest, payloadDigestOf({ mode: "DETERMINISTIC" }));
+
+      const row = await pool.query<{ state: string; published_ref: string }>(
+        "SELECT state, published_ref FROM outbox WHERE receipt_id = $1",
+        [receiptId],
+      );
+      assert.equal(row.rows[0]?.state, "PUBLISHED");
+      assert.equal(row.rows[0]?.published_ref, "0.0.5005:7:0.0.42@1.2");
+
+      // Nothing left to publish: a second run sends nothing.
+      assert.deepEqual(await publishPendingReceipts(pool, transport), { published: 0, failed: 0 });
+      assert.equal(submitted.length, 1);
+    });
+
+    it("keeps a receipt pending after a failed publish and gives up after the attempt budget", async () => {
+      const receiptId = freshReceiptId();
+      await enqueueReceipt(pool, "hcs-decisions", receiptId, { mode: "FALLBACK" });
+      const transport: HcsTransport = {
+        submit: async () => {
+          throw new Error("INSUFFICIENT_PAYER_BALANCE");
+        },
+      };
+
+      for (let run = 1; run < MAX_PUBLISH_ATTEMPTS; run += 1) {
+        assert.deepEqual(await publishPendingReceipts(pool, transport), { published: 0, failed: 1 });
+        const row = await pool.query<{ state: string }>(
+          "SELECT state FROM outbox WHERE receipt_id = $1",
+          [receiptId],
+        );
+        assert.equal(row.rows[0]?.state, "PENDING");
+      }
+
+      await publishPendingReceipts(pool, transport);
+      const final = await pool.query<{ state: string; attempts_made: number; last_error: string }>(
+        "SELECT state, attempts_made, last_error FROM outbox WHERE receipt_id = $1",
+        [receiptId],
+      );
+      assert.equal(final.rows[0]?.state, "FAILED");
+      assert.equal(final.rows[0]?.attempts_made, MAX_PUBLISH_ATTEMPTS);
+      assert.match(final.rows[0]?.last_error ?? "", /INSUFFICIENT_PAYER_BALANCE/);
     });
   },
 );

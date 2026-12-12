@@ -17,6 +17,7 @@ import {
   readCursor,
   toObservation,
 } from "../src/chain/observer.ts";
+import { readPaymentContext } from "../src/memory.ts";
 import { loadChainConfig } from "../src/config.ts";
 import { OBSERVE_INTERVAL_MS, enqueueObservation } from "../src/handlers.ts";
 
@@ -1012,6 +1013,61 @@ describe(
       assert.equal(result.applied, 3);
       const row = await pool.query("SELECT state, settler_address, provider_ref_hash FROM orders WHERE order_id = $1", [orderId]);
       assert.deepEqual(row.rows[0], { state: "PAYING", settler_address: SETTLER, provider_ref_hash: providerRefHash });
+    });
+
+    it("records terminal memory from verified block timestamps, once per attempt", async () => {
+      // Synthetic encoded logs in an isolated TEST database only. The real
+      // observer must read the terminal block before it may record evidence.
+      const vault = `0x${randomBytes(20).toString("hex")}` as Address;
+      const intent = await insertIntent(OWNER, 2_000_000n);
+      const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const created = {
+        ...vaultLog("OrderCreated", { orderId, owner: OWNER, maxDebitUsdc: 2_000_000n }),
+        address: vault, blockNumber: 1n,
+      } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, created);
+      const assigned = {
+        ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1_900_000n }),
+        address: vault, blockNumber: 2n,
+      } as Log;
+      const initiated = {
+        ...vaultLog("PaymentInitiated", { orderId, attempt: 1n, providerRefHash: `0x${randomBytes(32).toString("hex")}` }),
+        address: vault, blockNumber: 3n,
+      } as Log;
+      const settled = {
+        ...vaultLog("Settled", { orderId, attempt: 1n, principalUsdc: 1_900_000n, feeUsdc: 50_000n, unusedUsdc: 50_000n }),
+        address: vault, blockNumber: 4n,
+        blockHash: `0x${randomBytes(32).toString("hex")}`,
+      } as Log;
+      const timestamp = 1_765_000_000n;
+      const base = stubClient(296n, [settled, initiated, assigned, consumed, created],
+        new Map([[orderId, orderFieldsFor(intent)]]));
+      const client = {
+        ...base,
+        getBlock: async () => ({ hash: settled.blockHash, number: settled.blockNumber, timestamp }),
+      } as unknown as PublicClient;
+      const result = await observeRange(pool, client, 296n, vault, 1n, 4n);
+      assert.equal(result.applied, 4);
+      const caller = { ownerId: "owner-1", ownerAddress: OWNER };
+      const memory = await readPaymentContext(pool, caller, { chainId: 296n, vaultAddress: vault }, timestamp + 1n);
+      assert.equal(memory.lastSuccessfulPayment?.settlerAddress, SETTLER);
+      assert.equal(memory.lastSuccessfulPayment?.settledDebitUsdc, "1950000");
+      assert.equal(memory.lastSuccessfulPayment?.transactionHash, settled.transactionHash);
+      assert.equal(memory.lastSuccessfulPayment?.terminalSeconds, timestamp.toString());
+      assert.equal(memory.lastSuccessfulPayment?.amountInrPaise, null);
+      assert.equal(memory.independentFiatVerification, false);
+      assert.equal(memory.successfulPayments30Days, "1");
+      assert.equal(memory.agents[0]?.trend, "INSUFFICIENT_EVIDENCE");
+      // Re-reading the same block does not add another outcome.
+      await pool.query("UPDATE chain_cursors SET last_scanned_block = 3 WHERE chain_id = 296 AND vault_address = $1", [vault]);
+      assert.equal((await observeRange(pool, client, 296n, vault, 1n, 4n)).applied, 0);
+      assert.equal((await pool.query("SELECT 1 FROM attempt_outcomes WHERE order_id = $1", [orderId])).rowCount, 1);
+      // A bad block response must halt the read, even during replay.
+      await pool.query("UPDATE chain_cursors SET last_scanned_block = 3 WHERE chain_id = 296 AND vault_address = $1", [vault]);
+      const bad = { ...base, getBlock: async () => ({ hash: REF_HASH, number: 4n, timestamp }) } as unknown as PublicClient;
+      await assert.rejects(() => observeRange(pool, bad, 296n, vault, 1n, 4n), /block time/);
+      const cursor = await pool.query("SELECT last_scanned_block::text AS block FROM chain_cursors WHERE vault_address = $1", [vault]);
+      assert.equal(cursor.rows[0]?.block, "3");
     });
 
     it("preserves the attempt number through OrderCancelled instead of resetting it to zero", async () => {

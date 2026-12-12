@@ -245,7 +245,8 @@ export async function decideTreasury(input: TreasuryInput): Promise<TreasuryDeci
  *   proposal - Swap built by decideTreasury.
  *   books - Fresh books for the same chain.
  *   policy - Spend, slippage, gas, and allowlists.
- *   ledger - Reservation for one chain and one source token. It must already be durable.
+ *   ledger - Current spending balance for one chain and source token from a durable store.
+ *   persist - Atomically claims the plan in that store before simulation when supplied.
  *   now - Unix time in seconds.
  *   stateSource - INJECTED or LOCAL_SIMULATED.
  *   adapter - EX-05 surface. testOnly adapters are refused.
@@ -253,7 +254,7 @@ export async function decideTreasury(input: TreasuryInput): Promise<TreasuryDeci
  * Returns:
  *   ok, or a reason. The adapter execute method is not called. The reserved amount is quote.amountIn.
  *
- * Errors: None. Adapter read failures release the reservation and return ADAPTER_FAILED.
+ * Errors: DatabaseError - A durable reservation failed. Adapter read failures return ADAPTER_FAILED.
  */
 export async function claimExecution(input: {
   proposal: ExecutionProposal;
@@ -263,6 +264,7 @@ export async function claimExecution(input: {
   now: bigint;
   stateSource: StateSource;
   adapter: TreasuryAdapter;
+  persist?: () => Promise<boolean>;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (input.stateSource !== "INJECTED") return { ok: false, reason: "LOCAL_SIMULATED" };
   if (input.books.dataKind !== "LIVE") return { ok: false, reason: "SIMULATED_BALANCES" };
@@ -280,6 +282,10 @@ export async function claimExecution(input: {
   if (input.ledger.usedActionIds.has(input.proposal.actionId)) return { ok: false, reason: "REUSED_AUTHORIZATION" };
   if (!tryReserve(input.ledger, input.proposal.spendSettlement, input.proposal.actionId, input.policy, input.now)) {
     return { ok: false, reason: "DAILY_CAP" };
+  }
+  if (input.persist && !await input.persist()) {
+    releaseReserve(input.ledger, input.proposal.spendSettlement, input.proposal.actionId);
+    return { ok: false, reason: "DURABLE_RESERVATION_REFUSED" };
   }
   try {
     const inventory = await input.adapter.readInventory(input.books.account, input.books.chainId, input.proposal.quote.tokenIn);

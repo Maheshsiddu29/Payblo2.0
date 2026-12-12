@@ -381,3 +381,45 @@ test("a disagreeing form amount conflicts with the prompt", () => {
   );
   assert.ok(draft.issues.some((issue) => /form amount and the prompt amount/.test(issue.text)));
 });
+
+/**
+ * Checks repeated spoken money with and without punctuation from recognition.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - The repeated amount was summed or the recipient was lost.
+ */
+function repeatedVoiceAmounts(): void {
+  const brother = { id: "c-bro", name: "Brother", upi: "fixture@bank" };
+  for (const amount of ["five thousand, five thousand", "five thousand five thousand", "5,000, 5,000", "5,000 5,000"]) {
+    const { draft } = compilePaymentDraft(input(`Hey Pablo, um, I want to send, uh, ${amount} USDC to my brother.`, { contacts: [brother] }));
+    assert.equal(draft.amountUsdc, "5000000000");
+    assert.equal(draft.contactId, brother.id);
+  }
+}
+
+/**
+ * Checks that an amount-only correction retains the recipient and currency.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - The compiler kept an old amount or accepted a different currency.
+ */
+function correctedVoiceAmount(): void {
+  const normal = compilePaymentDraft(input("Send 100 USDC to Mom. Actually, make it 200."));
+  assert.equal(normal.draft.amountUsdc, "200000000");
+  assert.equal(normal.draft.contactName, "Mom");
+  assert.equal(normal.speech.corrected, true);
+  const invalid = compilePaymentDraft(input("Send 100 USDC to Mom. Actually, make it 200 INR."));
+  assert.equal(invalid.draft.amountUsdc, null);
+  assert.ok(invalid.draft.issues.length > 0);
+}
+
+test("filled spoken requests keep repeated written and numeric amounts once", repeatedVoiceAmounts);
+test("an amount-only correction uses the same recipient and currency", correctedVoiceAmount);

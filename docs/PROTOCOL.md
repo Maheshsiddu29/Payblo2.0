@@ -112,6 +112,19 @@ The terminal attestation must carry that same hash. A reference is unique
 across orders and attempts. The provider id keeps two providers from
 colliding when their own reference strings match.
 
+EX04 Cashfree sandbox uses merchant `transfer_id`, not the provider-generated
+`cf_transfer_id`. The ID is `pb_` followed by the first 37 hex digits of
+keccak256 of the UTF-8 string
+`payblo:cashfree:v1:<chainId>:<lowercaseVault>:<orderId>:<attempt>`.
+The provider id is keccak256 of UTF-8 `cashfree:sandbox:v2`; use the
+existing shared `hashProviderReference` helper. The signed quote is recorded
+before assignment; the worker verifies its digest against the successful
+observed assignment transaction. A stable reference is bound and PAYING
+is confirmed before the first provider POST. Unknown outcomes remain locked
+and are reconciled by GET of the same merchant transfer ID, never a blind POST.
+Existing attempts that were bound using the previous cf_transfer_id format
+must be reconciled separately, not migrated or resent automatically.
+
 Daily policy spend resets at 00:00:00 UTC. `utcDayStart` is the timestamp
 divided by 86400, then multiplied by 86400. `ensNamehash` is the settler's
 canonical identity. The registry does not store a display name.
@@ -307,7 +320,7 @@ There is no bond slashing.
 - The Hedera testnet token address and its decimals.
 - The reference rate used to enforce `maxSlippageBps`. The field is
   checked only for the range 0 to 10_000.
-- The provider evidence format, the verifier key, and the Cashfree sandbox
-  mapping onto `providerRefHash`.
+- Live sandbox evidence and verifier configuration. Confirm exact response
+  fields/status codes with the provider before enabling payout execution.
 Unused authorization returns to available balance at settlement or at a
 safe cancellation, not at assignment.

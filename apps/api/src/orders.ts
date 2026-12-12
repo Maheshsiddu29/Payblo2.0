@@ -12,6 +12,7 @@ import {
   parseBytes32,
 } from "@payblo/shared";
 import { isUniqueViolation } from "./intents.ts";
+import { queueSettlementAudit } from "./integrations/hcs.ts";
 
 /** One observed chain effect, as EX02 will supply it. */
 export type ChainObservation = {
@@ -42,6 +43,8 @@ export type ChainObservation = {
   setsProviderRefHash: boolean;
   /** True for the events that mark progress on a specific attempt. */
   recordsAttempt: boolean;
+  /** Only the chain observer supplies this after reading the canonical terminal block. */
+  terminalEvidence?: { timestampSeconds: bigint; debitUsdc: bigint | null };
 };
 
 export type OrderProjection = {
@@ -82,6 +85,7 @@ export type OrderView = {
   intent: {
     intentId: Bytes32;
     ownerAddress: Address;
+    ownerId: string;
     recipientCommitment: Bytes32;
     settlementAsset: Address;
     maxDebitUsdc: bigint;
@@ -93,6 +97,16 @@ export type OrderView = {
   };
   attempts: AttemptRecord[];
   receipts: ReceiptRecord[];
+  settlement: {
+    debitUsdc: string;
+    feeUsdc: string | null;
+    recipientPaise: string | null;
+    purpose: string | null;
+    agentEns: string | null;
+    provider: "CASHFREE_SANDBOX" | "RAPYD_SANDBOX" | "SIMULATOR" | null;
+    terminalSeconds: string;
+    hcs: { receiptId: string; txId: string; topicId: string | null; sequenceNumber: string | null; publishedAt: string } | null;
+  } | null;
 };
 
 /**
@@ -335,6 +349,63 @@ export async function applyChainObservation(
     return { applied: false };
   }
 
+  // A terminal memory entry must refer to an already initiated attempt.
+  // Direct projection callers without a chain timestamp do not create proof.
+  const terminal = observation.terminalEvidence;
+  if (terminal !== undefined) {
+    const success = observation.kind === "Settled" && observation.state === "SETTLED"
+      && observation.providerStatus === "SUCCESS" && terminal.debitUsdc !== null;
+    const failure = observation.kind === "FinalFailureRecorded" && observation.state === "FINAL_FAILED"
+      && observation.terminalFailureVerified && observation.providerStatus === "FINAL_FAILURE"
+      && terminal.debitUsdc === null;
+    const priorAttempt = await client.query<{
+      settler_address: string;
+      provider_status: string;
+      provider_ref_hash: string | null;
+    }>(
+      `SELECT settler_address, provider_status, provider_ref_hash FROM attempts
+         WHERE order_id = $1 AND attempt_number = $2 FOR UPDATE`,
+      [orderId, updatedRow.attempt],
+    );
+    const attempt = priorAttempt.rows[0];
+    if ((!success && !failure) || terminal.timestampSeconds <= 0n ||
+        updatedRow.attempt !== observation.attempt.toString() ||
+        updatedRow.settler_address === null || attempt === undefined ||
+        attempt.settler_address !== updatedRow.settler_address || attempt.provider_ref_hash === null ||
+        !["INITIATED", "PENDING", "UNKNOWN"].includes(attempt.provider_status)) {
+      throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Terminal memory evidence does not match an initiated attempt");
+    }
+    // One durable outcome per attempt, written in the same transaction as
+    // the receipt. A conflicting new terminal event rolls back the range.
+    await client.query(
+      `INSERT INTO attempt_outcomes
+         (order_id, attempt_number, chain_id, tx_hash, log_index, settler_address,
+          status, terminal_seconds, debit_usdc)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [orderId, updatedRow.attempt, chainId, txHash, observation.logIndex,
+       updatedRow.settler_address, success ? "SUCCESS" : "FINAL_FAILURE",
+       amountToDecimalString(terminal.timestampSeconds),
+       terminal.debitUsdc === null ? null : amountToDecimalString(terminal.debitUsdc)],
+    );
+    // The verified outcome and its HCS audit event are written together. Agent memory reads
+    // attempt_outcomes directly, so it updates with this commit.
+    await queueSettlementAudit(client, {
+      orderId, attempt: updatedRow.attempt, success, txHash, terminalSeconds: terminal.timestampSeconds,
+    });
+  }
+
+  if (observation.kind === "QuoteAssigned" && updatedRow.settler_address !== null) {
+    // Confirmed execution of an assignment is the observed QuoteAssigned for the decision's
+    // selected settler. A claim, a submission or a reconciliation becomes EXECUTED only here.
+    await client.query(
+      `UPDATE decisions d SET execution_status = 'EXECUTED', assignment_tx_hash = $3
+         FROM quotes q
+        WHERE d.order_id = $1 AND d.attempt_number = $2 AND q.quote_digest = d.selected_quote_digest
+          AND q.settler_address = $4 AND d.execution_status IN ('CLAIMED', 'SUBMITTED', 'RECONCILING')`,
+      [orderId, updatedRow.attempt, parseBytes32(observation.txHash), updatedRow.settler_address],
+    );
+  }
+
   if (observation.recordsAttempt && updatedRow.settler_address !== null) {
     try {
       await client.query(
@@ -435,6 +506,65 @@ export async function countUnresolvedObservations(pool: Pool): Promise<number> {
 }
 
 /**
+ * Records one payout-provider callback or status read.
+ *
+ * The unique (provider, providerEventId) makes a duplicate or out-of-order
+ * read a no-op, the same guarantee chain_receipts gives the chain side. Only
+ * a digest of what the provider reported is kept; the raw recipient
+ * identifier never reaches this table.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   event.provider - Provider name, e.g. "cashfree".
+ *   event.providerEventId - The provider's own id for this read.
+ *   event.providerRefHash - keccak256 binding this event to an attempt's
+ *   providerRefHash.
+ *   event.providerStatus - Status this read reported.
+ *   event.payloadDigest - Digest of what the provider reported.
+ *
+ * Returns: nothing.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function recordProviderEvent(
+  client: Pool | PoolClient,
+  event: {
+    provider: string;
+    providerEventId: string;
+    providerRefHash: Bytes32;
+    providerStatus: ProviderStatus;
+    payloadDigest: Bytes32;
+    evidence?: import("./providers/payout.ts").PaymentEvidence;
+    /** Reported provider charge and tax in paise; null or absent means unverified. */
+    serviceChargePaise?: bigint | null;
+    serviceTaxPaise?: bigint | null;
+  },
+): Promise<void> {
+  await client.query(
+    `INSERT INTO provider_events (
+       provider, provider_event_id, provider_ref_hash, provider_status, payload_digest,
+       service_charge_paise, service_tax_paise, evidence
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+    [
+      event.provider,
+      event.providerEventId,
+      parseBytes32(event.providerRefHash),
+      event.providerStatus,
+      parseBytes32(event.payloadDigest),
+      event.serviceChargePaise == null ? null : amountToDecimalString(event.serviceChargePaise),
+      event.serviceTaxPaise == null ? null : amountToDecimalString(event.serviceTaxPaise),
+      event.evidence === undefined ? null : {
+        ...event.evidence,
+        paid: event.evidence.paid === null ? null : {
+          currency: event.evidence.paid.currency, minor: event.evidence.paid.minor.toString(),
+        },
+      },
+    ],
+  );
+}
+
+/**
  * Records one settlement attempt.
  *
  * The database enforces what assertNextAttempt enforces in memory: an attempt
@@ -527,7 +657,7 @@ export async function readOrderView(
   const key = parseBytes32(id);
 
   const intentResult = await client.query(
-    `SELECT i.intent_id, i.owner_address, i.recipient_commitment, i.settlement_asset,
+    `SELECT i.intent_id, i.owner_id, i.owner_address, i.recipient_commitment, i.settlement_asset,
             i.max_debit_usdc::text AS max_debit_usdc, i.max_fee_usdc::text AS max_fee_usdc,
             i.min_inr_paise::text AS min_inr_paise, i.risk_preference,
             i.deadline_seconds::text AS deadline_seconds, i.state
@@ -576,6 +706,7 @@ export async function readOrderView(
 
   let attempts: AttemptRecord[] = [];
   let receipts: ReceiptRecord[] = [];
+  let settlement: OrderView["settlement"] = null;
 
   if (order !== null) {
     const attemptRows = await client.query(
@@ -611,11 +742,68 @@ export async function readOrderView(
     }));
   }
 
+  if (order?.state === "SETTLED") {
+    const evidence = await client.query<{
+      debit_usdc: string; fee_usdc: string | null; recipient_paise: string | null; purpose: string | null; agent_ens: string | null;
+      terminal_seconds: string; providers: string[]; receipt_id: string | null; published_ref: string | null;
+      published_at: string | null;
+    }>(
+      `SELECT a.debit_usdc::text, q.fee_usdc::text, q.amount_inr_paise::text AS recipient_paise, i.purpose,
+              CASE WHEN q.quote_digest IS NOT NULL THEN d.selected_ens_name END AS agent_ens,
+              a.terminal_seconds::text, ARRAY(SELECT DISTINCT provider FROM provider_events
+                WHERE provider_ref_hash = $3 AND provider_status = 'SUCCESS') AS providers,
+              h.receipt_id, h.published_ref, h.updated_at::text AS published_at
+         FROM attempt_outcomes a
+         JOIN chain_receipts r ON r.chain_id = a.chain_id AND r.tx_hash = a.tx_hash AND r.log_index = a.log_index
+         JOIN orders o ON o.order_id = a.order_id AND o.chain_id = a.chain_id
+         JOIN intents i ON i.intent_id = o.intent_id
+         LEFT JOIN decisions d ON d.order_id = a.order_id AND d.attempt_number = a.attempt_number
+           AND d.execution_status = 'EXECUTED'
+         LEFT JOIN quotes q ON q.quote_digest = d.selected_quote_digest AND q.order_id = a.order_id
+           AND q.attempt_number = a.attempt_number AND q.settler_address = a.settler_address
+           AND q.principal_usdc + q.fee_usdc = a.debit_usdc
+         LEFT JOIN LATERAL (
+           SELECT receipt_id, published_ref, updated_at FROM outbox
+            WHERE topic = 'hcs' AND state = 'PUBLISHED'
+              AND payload->>'orderId' = a.order_id AND payload->>'transactionHash' = a.tx_hash
+              AND payload->>'eventType' = 'SETTLEMENT_CONFIRMED'
+            ORDER BY outbox_id LIMIT 1
+         ) h ON true
+        WHERE a.order_id = $1 AND a.attempt_number = $2 AND a.status = 'SUCCESS'
+          AND r.order_id = a.order_id AND r.kind = 'Settled'`,
+      [order.orderId, amountToDecimalString(order.attempt), order.providerRefHash],
+    );
+    const facts = evidence.rows[0];
+    if (facts !== undefined) {
+      // The outbox publishes either a full topic pointer or a transaction ID.
+      const pointer = /^(\d+\.\d+\.\d+):([1-9]\d*):(.+)$/.exec(facts.published_ref ?? "");
+      const transaction = /^(\d+\.\d+\.\d+)@(\d+)\.(\d{1,9})$/.exec(pointer?.[3] ?? facts.published_ref ?? "");
+      const txId = transaction ? [transaction[1], transaction[2], transaction[3]?.padStart(9, "0")].join("-") : null;
+      const provider = facts.providers.length === 1 ? facts.providers[0] : null;
+      settlement = {
+        debitUsdc: facts.debit_usdc,
+        feeUsdc: facts.fee_usdc,
+        recipientPaise: facts.recipient_paise,
+        purpose: facts.purpose,
+        agentEns: facts.agent_ens,
+        provider: provider === "cashfree" ? "CASHFREE_SANDBOX" : provider === "rapyd" ? "RAPYD_SANDBOX"
+          : provider === "cashfree-simulator" ? "SIMULATOR" : null,
+        terminalSeconds: facts.terminal_seconds,
+        hcs: txId && facts.receipt_id && facts.published_at ? {
+          receiptId: facts.receipt_id, txId, topicId: pointer?.[1] ?? null,
+          sequenceNumber: pointer?.[2] ?? null, publishedAt: new Date(facts.published_at).toISOString(),
+        } : null,
+      };
+    }
+  }
+
   return {
     order,
+    settlement,
     intent: {
       intentId: parseBytes32(intentRow.intent_id),
       ownerAddress: parseAddress(intentRow.owner_address),
+      ownerId: intentRow.owner_id,
       recipientCommitment: parseBytes32(intentRow.recipient_commitment),
       settlementAsset: parseAddress(intentRow.settlement_asset),
       maxDebitUsdc: amountFromDecimalString(intentRow.max_debit_usdc),
@@ -627,5 +815,149 @@ export async function readOrderView(
     },
     attempts,
     receipts,
+  };
+}
+
+/** What START_PAYOUT and RECONCILE_ATTEMPT need to act on one order, including the sealed recipient. Never serialized over HTTP. */
+export type PayoutOrder = {
+  orderId: Bytes32;
+  intentId: Bytes32;
+  state: OrderState;
+  attempt: bigint;
+  settlerAddress: Address | null;
+  chainId: bigint;
+  vaultAddress: Address;
+  recipientCommitment: Bytes32;
+  settlementAsset: Address;
+  ownerAddress: Address;
+  maxDebitUsdc: bigint;
+  maxFeeUsdc: bigint;
+  minInrPaise: bigint;
+  deadlineSeconds: bigint;
+  sealedRecipient: { ciphertext: Buffer; iv: Buffer; tag: Buffer; salt: Bytes32 };
+};
+
+/**
+ * Reads one order joined with the intent fields a payout needs: the
+ * recipient's sealed ciphertext and the invariant fields (recipient
+ * commitment, settlement asset) a quote does not carry.
+ *
+ * Unlike readOrderView, this is never returned over HTTP: the sealed
+ * recipient it carries must only reach openBoundRecipient, inside the process
+ * that calls the payout provider.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   orderId - Order to read.
+ *
+ * Returns:
+ *   The order for payout, or null when no order with that id exists.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function readOrderForPayout(
+  client: Pool | PoolClient,
+  orderId: Bytes32,
+): Promise<PayoutOrder | null> {
+  const result = await client.query(
+    `SELECT o.order_id, o.intent_id, o.state, o.attempt::text AS attempt,
+            o.settler_address, o.chain_id::text AS chain_id, o.vault_address,
+            i.recipient_commitment, i.settlement_asset,
+            i.recipient_ciphertext, i.recipient_iv, i.recipient_tag, i.recipient_salt,
+            i.owner_address, i.max_debit_usdc::text, i.max_fee_usdc::text,
+            i.min_inr_paise::text, i.deadline_seconds::text
+       FROM orders o
+       JOIN intents i ON i.intent_id = o.intent_id
+      WHERE o.order_id = $1`,
+    [parseBytes32(orderId)],
+  );
+  const row = result.rows[0];
+  if (row === undefined) return null;
+  return {
+    orderId: parseBytes32(row.order_id),
+    intentId: parseBytes32(row.intent_id),
+    state: row.state as OrderState,
+    attempt: amountFromDecimalString(row.attempt),
+    settlerAddress: row.settler_address === null ? null : parseAddress(row.settler_address),
+    chainId: amountFromDecimalString(row.chain_id),
+    vaultAddress: parseAddress(row.vault_address),
+    recipientCommitment: parseBytes32(row.recipient_commitment),
+    settlementAsset: parseAddress(row.settlement_asset),
+    ownerAddress: parseAddress(row.owner_address),
+    maxDebitUsdc: amountFromDecimalString(row.max_debit_usdc),
+    maxFeeUsdc: amountFromDecimalString(row.max_fee_usdc),
+    minInrPaise: amountFromDecimalString(row.min_inr_paise),
+    deadlineSeconds: amountFromDecimalString(row.deadline_seconds),
+    sealedRecipient: {
+      salt: parseBytes32(row.recipient_salt),
+      ciphertext: row.recipient_ciphertext,
+      iv: row.recipient_iv,
+      tag: row.recipient_tag,
+    },
+  };
+}
+
+/**
+ * Lists the order and attempt of every order currently in one state.
+ *
+ * For RECONCILE_ATTEMPT's ticker: nothing pushes a status change from
+ * Cashfree, so a periodic scan is what notices a reconciling order exists
+ * at all, the same reason OBSERVE_ORDER is polled rather than triggered.
+ *
+ * Inputs:
+ *   pool - Database pool.
+ *   state - State to match, e.g. "RECONCILING".
+ *
+ * Returns:
+ *   Order and attempt pairs currently in that state.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function listOrderAttemptsByState(
+  pool: Pool,
+  state: OrderState,
+): Promise<Array<{ orderId: Bytes32; attempt: bigint }>> {
+  const result = await pool.query<{ order_id: string; attempt: string }>(
+    `SELECT order_id, attempt::text AS attempt FROM orders WHERE state = $1`,
+    [state],
+  );
+  return result.rows.map((row) => ({
+    orderId: parseBytes32(row.order_id),
+    attempt: amountFromDecimalString(row.attempt),
+  }));
+}
+
+/**
+ * Finds the order and attempt a provider reference is bound to.
+ *
+ * Reads attempts.provider_ref_hash, which the observer fills from
+ * PaymentInitiated. A webhook arriving before the observer has applied that
+ * event finds nothing here; RECONCILE_ATTEMPT's ticker still covers the
+ * order, so that is a delay, not a loss.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   providerRefHash - Reference hash, from providerRefHashFor.
+ *
+ * Returns:
+ *   The order and attempt, or null when no attempt carries that reference.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function findAttemptByProviderRef(
+  client: Pool | PoolClient,
+  providerRefHash: Bytes32,
+): Promise<{ orderId: Bytes32; attempt: bigint } | null> {
+  const result = await client.query<{ order_id: string; attempt_number: string }>(
+    `SELECT order_id, attempt_number::text AS attempt_number
+       FROM attempts
+      WHERE provider_ref_hash = $1`,
+    [parseBytes32(providerRefHash)],
+  );
+  const row = result.rows[0];
+  if (row === undefined) return null;
+  return {
+    orderId: parseBytes32(row.order_id),
+    attempt: amountFromDecimalString(row.attempt_number),
   };
 }

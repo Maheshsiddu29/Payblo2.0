@@ -1,8 +1,11 @@
 import { pathToFileURL } from "node:url";
 import { keccak256, toBytes, type Hex } from "viem";
-import { Client, PrivateKey, Status, TopicMessageSubmitTransaction } from "@hiero-ledger/sdk";
+import { Client, PrivateKey, Status, TopicMessageSubmitTransaction, TransactionId, type TransactionReceipt, type TransactionResponse } from "@hiero-ledger/sdk";
 import { SelectionMode, amountFromDecimalString, amountToDecimalString } from "@payblo/shared";
+import type { Pool, PoolClient } from "pg";
 import type { AuctionDecision } from "../agents/coordinator.ts";
+import { enqueueReceipt } from "../chain/outbox.ts";
+import { JobKind, enqueueJob } from "../jobs.ts";
 import type { TreasuryDecision } from "../agents/treasury.ts";
 
 export const HCS_SCHEMA_VERSION = "payblo.hcs.v1";
@@ -12,6 +15,7 @@ export const SMOKE_LABEL = "PAYBLO_HCS_SMOKE_TEST";
 export const HcsEventType = {
   AUCTION_DECISION: "AUCTION_DECISION",
   TREASURY_DECISION: "TREASURY_DECISION",
+  TREASURY_CONFIRMED: "TREASURY_CONFIRMED",
   POLICY_REJECTION: "POLICY_REJECTION",
   SETTLEMENT_CONFIRMED: "SETTLEMENT_CONFIRMED",
   SETTLEMENT_FAILED: "SETTLEMENT_FAILED",
@@ -66,6 +70,7 @@ export type AuditEvent = {
   policyResult: PolicyResult;
   executionStatus: AuditExecutionStatus;
   transactionHash: string | null;
+  evidenceHash?: string;
   modelId: string | null;
   modelLatencyMs: string | null;
   recordedAt: string;
@@ -83,7 +88,7 @@ export type AuditRecord = {
 };
 
 export type AuditJournal = {
-  read(eventId: string): Promise<AuditRecord | null>;
+  claim(pending: AuditRecord, retryFailed: boolean): Promise<AuditRecord | null>;
   write(record: AuditRecord): Promise<void>;
 };
 
@@ -202,9 +207,21 @@ export function operatorFromEnv(env: NodeJS.ProcessEnv = process.env): HcsOperat
 export function memoryJournal(): AuditJournal {
   const records = new Map<string, AuditRecord>();
   return {
-    async read(eventId) {
-      return records.get(eventId) ?? null;
+    /**
+     * Atomically fences a new send in this journal before any network call.
+     * Inputs: pending - Canonical event and initial state. retryFailed - Explicit retry of a rejection.
+     * Returns: Existing record if held, otherwise null after a successful claim. Errors: None.
+     */
+    async claim(pending, retryFailed) {
+      const existing = records.get(pending.eventId);
+      if (existing && (existing.status !== "FAILED" || !retryFailed)) return existing;
+      records.set(pending.eventId, pending);
+      return null;
     },
+    /**
+     * Saves the outcome of the claimed send.
+     * Inputs: record - Observed publication state. Returns: Nothing. Errors: None.
+     */
     async write(record) {
       records.set(record.eventId, record);
     },
@@ -424,6 +441,10 @@ export function createAuditEvent(record: Record<string, unknown>): AuditEvent {
     throw new HcsError("MISSING_FIELD", "A confirmed settlement needs the caller's transaction hash");
   }
   const orderId = optionalHash(record, "orderId");
+  const evidenceHash = optionalHash(record, "evidenceHash");
+  if (typed === HcsEventType.TREASURY_CONFIRMED
+      ? (!transactionHash || !evidenceHash || orderId !== null || policyResult !== "PASSED")
+      : evidenceHash !== null) throw new HcsError("INVALID_EVENT", "Treasury audit evidence is missing or mismatched");
   if (SETTLEMENT_TYPES.has(typed) && orderId === null) {
     throw new HcsError("MISSING_FIELD", "A settlement event needs an order id");
   }
@@ -445,6 +466,7 @@ export function createAuditEvent(record: Record<string, unknown>): AuditEvent {
     policyResult,
     executionStatus,
     transactionHash,
+    ...(evidenceHash === null ? {} : { evidenceHash }),
     modelId: optionalModel(record),
     modelLatencyMs: optionalDecimal(record, "modelLatencyMs"),
     recordedAt: requiredDecimal(record, "recordedAt"),
@@ -481,6 +503,7 @@ export function serializeAuditEvent(event: AuditEvent): { eventId: Hex; message:
     policyResult: event.policyResult,
     executionStatus: event.executionStatus,
     transactionHash: event.transactionHash,
+    ...(event.evidenceHash === undefined ? {} : { evidenceHash: event.evidenceHash }),
     modelId: event.modelId,
     modelLatencyMs: event.modelLatencyMs,
     recordedAt: event.recordedAt,
@@ -503,7 +526,7 @@ export function serializeAuditEvent(event: AuditEvent): { eventId: Hex; message:
  *   config - Existing topic and test network.
  *   transport - Hedera submit function. Tests inject this.
  *   journal - Publication store. A process-local journal is not durable.
- *   confirmRetry - When true, a FAILED or PENDING record may be submitted again.
+ *   confirmRetry - When true, a definitive FAILED record may be submitted again.
  *
  * Returns:
  *   The publication record. Sequence and timestamp are copied from the transport or left null.
@@ -520,9 +543,6 @@ export async function publishAudit(input: {
 }): Promise<AuditRecord> {
   const config = checkedConfig(input.config);
   const serialized = serializeAuditEvent(input.event);
-  const existing = await input.journal.read(serialized.eventId);
-  if (existing?.status === "SUBMITTED" || existing?.status === "AMBIGUOUS") return existing;
-  if (existing && input.confirmRetry !== true) return existing;
   const pending: AuditRecord = {
     eventId: serialized.eventId,
     eventType: input.event.eventType,
@@ -532,7 +552,8 @@ export async function publishAudit(input: {
     consensusTimestamp: null,
     message: serialized.message,
   };
-  await input.journal.write(pending);
+  const existing = await input.journal.claim(pending, input.confirmRetry === true);
+  if (existing !== null) return existing;
   try {
     const receipt = await input.transport({
       network: config.network,
@@ -591,7 +612,7 @@ export async function publishAfterSettlement<T>(
  *
  * Errors:
  *   HcsError INVALID_OPERATOR - If the account id or key is rejected. The key is not included.
- *   Error - If the node submit throws. The publisher records that as FAILED.
+ *   Error - If local preparation fails. Once a send starts, missing evidence returns UNKNOWN.
  */
 export function hederaTopicTransport(operator: HcsOperator): HcsTransport {
   if (!TOPIC_ID.test(operator.accountId)) {
@@ -609,29 +630,38 @@ export function hederaTopicTransport(operator: HcsOperator): HcsTransport {
       : Client.forTestnet({ scheduleNetworkUpdate: false });
     client.setOperator(operator.accountId, privateKey);
     try {
-      const response = await new TopicMessageSubmitTransaction()
+      const id = TransactionId.generate(operator.accountId);
+      const transactionId = id.toString();
+      const submit = new TopicMessageSubmitTransaction()
         .setTopicId(request.topicId)
         .setMessage(request.message)
         .setMaxChunks(1)
-        .execute(client);
-      const transactionId = response.transactionId?.toString() ?? null;
-      let receipt: Awaited<ReturnType<typeof response.getReceipt>>;
+        .setTransactionId(id)
+        .setRegenerateTransactionId(false)
+        .setMaxAttempts(1)
+        .freezeWith(client);
+      const unknown = { transactionId, sequenceNumber: null, consensusTimestamp: null, outcome: "UNKNOWN" } as const;
+      let response: TransactionResponse;
+      let receipt: TransactionReceipt;
       try {
-        receipt = await response.getReceipt(client);
+        response = await submit.execute(client);
+        // The SDK convenience getReceipt can retry a transaction throttled at consensus.
+        receipt = await response.getReceiptQuery(client).setValidateStatus(false).execute(client);
       } catch {
-        return { transactionId, sequenceNumber: null, consensusTimestamp: null, outcome: "UNKNOWN" };
+        return unknown;
       }
-      const sequenceNumber = receipt.topicSequenceNumber?.toString() ?? null;
-      if (receipt.status.toString() !== Status.Ok.toString()) {
-        return { transactionId, sequenceNumber, consensusTimestamp: null, outcome: "REJECTED" };
+      if (receipt.status === Status.Ok || receipt.status === Status.Unknown || receipt.status === Status.ReceiptNotFound) {
+        return unknown;
       }
-      if (!sequenceNumber) {
-        return { transactionId, sequenceNumber: null, consensusTimestamp: null, outcome: "UNKNOWN" };
+      if (receipt.status !== Status.Success) {
+        return { transactionId, sequenceNumber: null, consensusTimestamp: null, outcome: "REJECTED" };
       }
+      const sequenceNumber = receipt.topicSequenceNumber?.toString();
+      if (!sequenceNumber || sequenceNumber === "0") return unknown;
       let consensusTimestamp: string | null = null;
       try {
-        const record = await response.getRecord(client);
-        consensusTimestamp = record.consensusTimestamp ? record.consensusTimestamp.toString() : null;
+        const record = await response.getRecordQuery(client).execute(client);
+        consensusTimestamp = record.consensusTimestamp?.toString() ?? null;
       } catch {
         consensusTimestamp = null;
       }
@@ -766,7 +796,7 @@ function assertExecutionPair(eventType: HcsEventType, executionStatus: AuditExec
   if (eventType === HcsEventType.POLICY_REJECTION && policyResult !== "REJECTED") {
     throw new HcsError("INVALID_EVENT", "A policy rejection must be REJECTED");
   }
-  if (eventType === HcsEventType.SETTLEMENT_CONFIRMED && executionStatus !== "EXECUTED") {
+  if ((eventType === HcsEventType.SETTLEMENT_CONFIRMED || eventType === HcsEventType.TREASURY_CONFIRMED) && executionStatus !== "EXECUTED") {
     throw new HcsError("INVALID_EVENT", "A confirmed settlement is an execution");
   }
   if (eventType === HcsEventType.SETTLEMENT_FAILED && executionStatus !== "FAILED") {
@@ -1027,3 +1057,78 @@ function isExecutionStatus(value: string): value is AuditExecutionStatus {
 
 const invokedDirectly = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invokedDirectly) await runHcsSmoke();
+
+/** Outbox topic for HCS settlement audit events. */
+export const HCS_OUTBOX_TOPIC = "hcs";
+
+/**
+ * Queues the HCS settlement audit event for a verified terminal outcome, with its publish job.
+ *
+ * Runs inside the observer's transaction that records the outcome, so the audit event exists exactly
+ * when the verified outcome does. Only attempts whose signed-auction decision has a confirmed
+ * (observed) assignment are audited, because the event carries that decision's hashes and claims
+ * an execution; a claimed, submitted or reconciling assignment is never published as executed. recordedAt is the terminal block time, so a
+ * replay produces the same event id and the outbox keeps one row.
+ *
+ * Inputs:
+ *   client - Transaction client of the observer.
+ *   outcome.orderId, outcome.attempt - Settled or failed attempt.
+ *   outcome.success - True for Settled, false for FinalFailureRecorded.
+ *   outcome.txHash - Transaction hash of the terminal event.
+ *   outcome.terminalSeconds - Block time of the terminal event.
+ *
+ * Returns:
+ *   The event id, or null when the attempt has no auction decision to audit.
+ *
+ * Errors:
+ *   HcsError - If the stored decision cannot form a valid event.
+ *   DatabaseError - If the write fails.
+ */
+export async function queueSettlementAudit(
+  client: Pool | PoolClient,
+  outcome: { orderId: string; attempt: string; success: boolean; txHash: string; terminalSeconds: bigint },
+): Promise<Hex | null> {
+  const found = await client.query<{
+    receipt_id: string; selection_mode: string; input_state_hash: string; candidate_set_hash: string;
+    deterministic_candidate_id: string | null; selected_quote_digest: string; selected_ens_namehash: string;
+    model_id: string | null; model_latency_ms: string | null;
+  }>(
+    `SELECT receipt_id, selection_mode, input_state_hash, candidate_set_hash, deterministic_candidate_id,
+            selected_quote_digest, selected_ens_namehash, model_id, model_latency_ms::text AS model_latency_ms
+       FROM decisions
+      WHERE order_id = $1 AND attempt_number = $2 AND selected_quote_digest IS NOT NULL
+        AND candidate_set_hash IS NOT NULL AND selected_ens_namehash IS NOT NULL
+        AND execution_status = 'EXECUTED'`,
+    [outcome.orderId, outcome.attempt],
+  );
+  const row = found.rows[0];
+  if (row === undefined) return null;
+  const event = createAuditEvent({
+    eventType: outcome.success ? HcsEventType.SETTLEMENT_CONFIRMED : HcsEventType.SETTLEMENT_FAILED,
+    decisionId: row.receipt_id,
+    orderId: outcome.orderId,
+    ensNamehash: row.selected_ens_namehash,
+    inputStateHash: row.input_state_hash,
+    candidateSetHash: row.candidate_set_hash,
+    deterministicCandidateId: row.deterministic_candidate_id,
+    selectedCandidateId: row.selected_quote_digest,
+    selectionMode: row.selection_mode,
+    policyResult: "PASSED",
+    executionStatus: outcome.success ? "EXECUTED" : "FAILED",
+    transactionHash: outcome.txHash,
+    modelId: row.model_id,
+    modelLatencyMs: row.model_latency_ms,
+    recordedAt: outcome.terminalSeconds.toString(10),
+    label: null,
+  });
+  const { eventId } = serializeAuditEvent(event);
+  await enqueueReceipt(client, HCS_OUTBOX_TOPIC, eventId, event);
+  await enqueueJob(client, {
+    kind: JobKind.PUBLISH_RECEIPT,
+    dedupeKey: `publish:${eventId}`,
+    orderId: outcome.orderId as Hex,
+    attemptNumber: BigInt(outcome.attempt),
+    maxAttempts: 1,
+  });
+  return eventId;
+}

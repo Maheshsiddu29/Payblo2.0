@@ -91,10 +91,16 @@ const SKIP_NAMES = new Set([
   "same",
   "receive",
   "amount",
+  "send",
+  "pay",
+  "transfer",
   "payment",
   "rate",
   "agent",
 ]);
+
+const OTHER_ASSETS = /^(?:ust|usdt|tether|btc|bitcoin|eth|ether|eur|euros?|gbp|pounds?|sgd|cad|aud|jpy)$/i;
+const NON_ASSETS = /^(?:usdc|inr|usd|rupees?|paise|dollars?|bucks|to|from|for|at|or|and|with|by|of|in|as|per|on|only|now|please|using|before|after|minutes?|seconds?)$/i;
 
 export const IssueKind = {
   AMBIGUOUS: "AMBIGUOUS",
@@ -109,6 +115,8 @@ export type IssueKind = (typeof IssueKind)[keyof typeof IssueKind];
 export type DraftIssue = {
   kind: IssueKind;
   text: string;
+  /** Identifies the draft field that may resolve this issue on a later turn. */
+  field?: "amount" | "currency" | "recipient" | "preference" | "fee" | "debit" | "expiry";
 };
 
 export type FieldSource = "EXPLICIT_PROMPT" | "MODEL" | "USER" | "DEFAULT" | "LAST_PAYMENT";
@@ -173,6 +181,8 @@ export type ModelStatus = "NONE" | "ACCEPTED" | "REJECTED" | "TIMEOUT" | "UNAVAI
 export type CompileResult = {
   draft: PaymentDraft;
   modelStatus: ModelStatus;
+  /** The explicitly named recipient, including an unresolved contact. */
+  recipient: string | null;
   /** How the words were read before the draft was built. */
   speech: SpeechPrep;
 };
@@ -219,17 +229,19 @@ export type PaymentReview = {
   authority: false;
 };
 
+/** Server-resolved destination for a saved contact or a payer's request. */
+export type SavedDestination = { contactId: string; contactVersion: number } | { paymentRequestId: string };
+
 /** Body of the execution API's POST /intents. Amounts are canonical integer strings. */
 export type IntentSubmission = {
   idempotencyKey: string;
-  recipient: string;
   settlementAsset: string;
   maxDebitUsdc: string;
   maxFeeUsdc: string;
   minInrPaise: string;
   riskPreference: RiskPreference;
   deadlineSeconds: string;
-};
+} & ({ recipient: string } | SavedDestination);
 
 export type SubmitLock =
   | { phase: "pending"; key: string }
@@ -362,12 +374,19 @@ function parseDecimalUnits(text: string, digits: number): MoneyResult {
  * Errors: None.
  */
 function parseWords(phrase: string): bigint | null {
-  const words = phrase
+  let words = phrase
     .toLowerCase()
     .replace(/-/g, " ")
     .split(/\s+/)
     .filter((word) => word !== "" && word !== "and");
   if (words.length === 0) return null;
+  for (let width = 1; width <= words.length / 2; width += 1) {
+    if (words.length % width === 0 && words.every((word, index) => word === words[index % width])) {
+      words = words.slice(0, width);
+      break;
+    }
+  }
+  if (words.filter((word) => word === "thousand").length > 1) return null;
   let total = 0n;
   let current = 0n;
   for (const word of words) {
@@ -413,6 +432,26 @@ function amountFromToken(raw: string, digits: number, signed: boolean): MoneyRes
     return { ok: true, amount };
   }
   return parseDecimalUnits(cleaned, digits);
+}
+
+/**
+ * Reads a whole amount answer with the compiler's sign, precision, and range checks.
+ *
+ * Inputs:
+ *   text - A number or English number words without a currency.
+ *   currency - Denomination for precision. USDC is also the limit for an unresolved amount.
+ *
+ * Returns: Canonical quantity and minor units, an issue, or null for non-amount text.
+ *
+ * Errors: None.
+ */
+export function readPaymentQuantity(text: string, currency: "USDC" | "INR"): { quantity: string; minorUnits: string } | DraftIssue | null {
+  const value = text.trim().replace(/^−/, "-");
+  const token = tokenBefore(value);
+  if (token === null || token.raw.trim() !== value.replace(/^-\s*/, "")) return null;
+  const digits = currency === "INR" ? INR_DECIMALS : USDC_DECIMALS;
+  const parsed = amountFromToken(token.raw, digits, token.signed);
+  return parsed.ok ? { quantity: formatScaled(parsed.amount, digits), minorUnits: parsed.amount.toString() } : moneyIssue(parsed.reason);
 }
 
 /**
@@ -499,13 +538,13 @@ function findAmounts(
  * Errors: None.
  */
 function moneyIssue(reason: "NEGATIVE" | "PRECISION" | "OVERFLOW" | "INVALID" | "ZERO"): DraftIssue {
-  if (reason === "NEGATIVE") return { kind: "INVALID", text: "Negative amounts are rejected." };
-  if (reason === "ZERO") return { kind: "INVALID", text: "Zero amounts are rejected." };
+  if (reason === "NEGATIVE") return { kind: "INVALID", field: "amount", text: "Negative amounts are rejected." };
+  if (reason === "ZERO") return { kind: "INVALID", field: "amount", text: "Zero amounts are rejected." };
   if (reason === "PRECISION") {
-    return { kind: "INVALID", text: "That amount has more decimal places than the currency allows." };
+    return { kind: "INVALID", field: "amount", text: "That amount has more decimal places than the currency allows." };
   }
-  if (reason === "OVERFLOW") return { kind: "INVALID", text: "That amount is larger than uint256." };
-  return { kind: "INVALID", text: "That amount is not a valid number." };
+  if (reason === "OVERFLOW") return { kind: "INVALID", field: "amount", text: "That amount is larger than uint256." };
+  return { kind: "INVALID", field: "amount", text: "That amount is not a valid number." };
 }
 
 /**
@@ -688,6 +727,7 @@ function overlaps(start: number, end: number, spans: readonly { start: number; e
  *   text - Prompt.
  *   pattern - Must capture the amount text in group 1.
  *   issues - Invalid amounts are appended here.
+ *   field - The fee or debit field constrained by this ceiling.
  *
  * Returns:
  *   The ceiling and its span, or null when the phrase is absent.
@@ -698,13 +738,14 @@ function ceiling(
   text: string,
   pattern: RegExp,
   issues: DraftIssue[],
+  field: "fee" | "debit",
 ): { amount: bigint; start: number; end: number } | null {
   const match = pattern.exec(text);
   if (match === null || match[1] === undefined || match.index === undefined) return null;
   const signed = text.slice(Math.max(0, match.index - 2), match.index).includes("-");
   const parsed = amountFromToken(match[1], USDC_DECIMALS, signed || match[1].trim().startsWith("-"));
   if (!parsed.ok) {
-    issues.push(moneyIssue(parsed.reason));
+    issues.push({ ...moneyIssue(parsed.reason), field });
     return null;
   }
   return { amount: parsed.amount, start: match.index, end: match.index + match[0].length };
@@ -724,8 +765,8 @@ function ceiling(
 function recipientNames(text: string): string[] {
   const names: string[] = [];
   const patterns = [
-    /\bto\s+([A-Za-z][A-Za-z'-]{0,40})\s+and\s+([A-Za-z][A-Za-z'-]{0,40})\b/gi,
-    /\bpay\s+([A-Za-z][A-Za-z'-]{0,40})\s+and\s+([A-Za-z][A-Za-z'-]{0,40})\b/gi,
+    /\bto\s+([A-Za-z][A-Za-z'-]{0,40})\s+(?:and|or)\s+([A-Za-z][A-Za-z'-]{0,40})\b/gi,
+    /\bpay\s+([A-Za-z][A-Za-z'-]{0,40})\s+(?:and|or)\s+([A-Za-z][A-Za-z'-]{0,40})\b/gi,
     /\bto\s+my\s+(brother|sister|mom|dad|mother|father)\b/gi,
     /\bto\s+([A-Za-z][A-Za-z'-]{0,40})\b/gi,
     /\bpay\s+([A-Za-z][A-Za-z'-]{0,40})\b/gi,
@@ -881,6 +922,78 @@ function applySpokenCorrection(text: string): { text: string; corrected: boolean
 }
 
 /**
+ * Applies an amount-only follow-up while retaining the original payment terms.
+ *
+ * Inputs:
+ *   text - Original instruction followed by “actually, make it …”.
+ *
+ * Returns: The amended instruction, an unresolved revision, or null for other instructions.
+ *
+ * Errors: None.
+ */
+function revisePrincipal(text: string): { text: string; corrected: boolean } | null {
+  const marker = /\b(?:actually[, ]+)?(?:make it|change (?:it|the amount) to)[,\s]+/i.exec(text);
+  if (marker === null) return null;
+  const before = text.slice(0, marker.index);
+  const after = text.slice(marker.index + marker[0].length);
+  const amount = new RegExp(
+    String.raw`^(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?|(?:${WORD})(?:[\s-]+(?:and[\s-]+)?(?:${WORD}))*)(?:\s+(USDC|INR))?[.!?]*$`,
+    "i",
+  ).exec(after);
+  const amounts = [...before.matchAll(/\b(?:USDC|INR)\b/gi)].flatMap((currency) => {
+    const token = tokenBefore(before.slice(0, currency.index));
+    return token === null ? [] : [{ currency, token }];
+  });
+  if (amount === null || amounts.length !== 1) return { text, corrected: false };
+  const { currency, token } = amounts[0]!;
+  if (token.signed || (amount[2] !== undefined && amount[2].toLowerCase() !== currency[0].toLowerCase())) {
+    return { text, corrected: false };
+  }
+  const start = currency.index - token.raw.length;
+  return { text: `${before.slice(0, start)}${amount[1]} ${before.slice(currency.index).trimEnd()}`, corrected: true };
+}
+
+/**
+ * Finds a currency the customer named that this compiler cannot settle.
+ *
+ * Inputs:
+ *   prompt - Normalized payment text with original ticker capitalization.
+ *
+ * Returns: A blocking issue with an optional USDC question, or null.
+ *
+ * Errors: None.
+ */
+function unsupportedAsset(prompt: string): DraftIssue | null {
+  for (const token of prompt.matchAll(/\b[a-z][a-z0-9]{1,11}\b/gi)) {
+    const unit = token[0];
+    if (NON_ASSETS.test(unit) || !(OTHER_ASSETS.test(unit) || /^[A-Z][A-Z0-9]{1,7}$/.test(unit))) continue;
+    const amount = tokenBefore(prompt.slice(0, token.index));
+    if (amount === null) continue;
+    if (/^ust$/i.test(unit)) {
+      const parsed = amountFromToken(amount.raw, USDC_DECIMALS, amount.signed);
+      if (parsed.ok) return { kind: "NEEDS_CLARIFICATION", field: "currency", text: `Did you mean ${formatUsdc(parsed.amount)} USDC?` };
+    }
+    return { kind: "UNSUPPORTED", field: "currency", text: "I can only draft payments in USDC or INR. Which currency did you mean?" };
+  }
+  return null;
+}
+
+/**
+ * Normalizes explicit spellings of supported currency names in either input channel.
+ *
+ * Inputs:
+ *   text - Typed or recognized words.
+ *
+ * Returns: Text with explicit currency aliases canonicalized.
+ *
+ * Errors: None. Dollar and unsupported asset mentions remain distinct from USDC.
+ */
+export function normalizePaymentCurrency(text: string): string {
+  return text.replace(/\b(?:u[.\s-]+s[.\s-]+d[.\s-]+c|usd\s+coin)\b/iug, "USDC")
+    .replace(/\bindian\s+rupees?\b/iug, "INR");
+}
+
+/**
  * Normalizes one spoken or typed utterance before the draft parser.
  *
  * Inputs:
@@ -892,10 +1005,11 @@ function applySpokenCorrection(text: string): { text: string; corrected: boolean
  * Errors: None.
  */
 export function prepareUtterance(raw: string): SpeechPrep {
-  let text = raw.replace(/\bhey\s+(?:payblo|pablo)\b[,:]?/gi, " ");
+  let text = normalizePaymentCurrency(raw).replace(/[‘’]/g, "'").replace(/−/g, "-")
+    .replace(/\bhey\s+(?:payblo|pablo)\b[,:]?/gi, " ");
   text = text.replace(/\b(?:um+|uh+|er+|ah+|hmm+|please|basically|you know|like)\b/gi, " ");
   text = text.replace(/\b(?:can|could|would) you\b/gi, " ");
-  text = text.replace(/\bi (?:want|need) you to\b/gi, " ");
+  text = text.replace(/\bi (?:want|need|would like) (?:you )?to\s+(?=(?:send|pay)\b)/gi, " ");
   for (const word of ["send", "pay", "to", "my"]) {
     const repeated = new RegExp(String.raw`\b${word}\s+${word}\b`, "gi");
     text = text.replace(repeated, word);
@@ -903,10 +1017,13 @@ export function prepareUtterance(raw: string): SpeechPrep {
   text = text.replace(/\s+/g, " ").trim();
   const cancelled = /\b(?:don'?t send|do not send|never ?mind|cancel(?: the payment)?|stop)\b/i.test(text) ||
     /\bactually\b[^.]{0,40}\bdon'?t\b/i.test(text);
-  const corrected = applySpokenCorrection(text);
-  text = collapseCommaRepeat(corrected.text);
+  text = collapseCommaRepeat(text);
+  const revision = revisePrincipal(text);
+  const corrected = revision ?? applySpokenCorrection(text);
+  text = corrected.text;
   const orAmounts = /\b(\d[\d,]*(?:\.\d+)?)\s+or\s+(\d[\d,]*(?:\.\d+)?)\b/i.exec(text);
-  const ambiguousChoice = orAmounts !== null && (orAmounts[1] ?? "").replace(/,/g, "") !== (orAmounts[2] ?? "").replace(/,/g, "");
+  const ambiguousChoice = revision?.corrected === false || orAmounts !== null &&
+    (orAmounts[1] ?? "").replace(/,/g, "") !== (orAmounts[2] ?? "").replace(/,/g, "");
   if (ambiguousChoice) text = text.replace(/\b\d[\d,]*(?:\.\d+)?\s+or\s+\d[\d,]*(?:\.\d+)?\b/i, " ");
   const repeatedPayment = /\b(?:twice|two times)\b/i.test(text);
   const explicitUsdc = /\busdc\b/i.test(text);
@@ -955,6 +1072,8 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
   }
 
   const lower = prompt.toLowerCase();
+  const assetIssue = prompt.length <= MAX_PROMPT_CHARS ? unsupportedAsset(prompt) : null;
+  if (assetIssue !== null) issues.push(assetIssue);
   if (/\b(every|each)\s+(day|week|month|monday|tuesday|wednesday|thursday|friday)|\b(monthly|weekly|daily|recurring|subscription)\b/.test(lower)) {
     issues.push({ kind: "UNSUPPORTED", text: "Recurring payments are not supported." });
   }
@@ -974,10 +1093,10 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
     });
   }
   if (/\b(btc|bitcoin|eth|eur|gbp|sgd)\b/.test(lower)) {
-    issues.push({ kind: "UNSUPPORTED", text: "Only USDC and INR amounts are supported." });
+    issues.push({ kind: "UNSUPPORTED", field: "currency", text: "Only USDC and INR amounts are supported." });
   }
   if (/\d(?:\.\d+)?e[+-]?\d/i.test(prompt)) {
-    issues.push({ kind: "INVALID", text: "Scientific notation is rejected." });
+    issues.push({ kind: "INVALID", field: "amount", text: "Scientific notation is rejected." });
   }
   if (speech.cancelled) {
     issues.push({ kind: "UNSUPPORTED", text: "The payment was cancelled." });
@@ -986,12 +1105,12 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
     issues.push({ kind: "UNSUPPORTED", text: "Sending the same payment more than once is not supported." });
   }
   if (speech.ambiguousChoice) {
-    issues.push({ kind: "NEEDS_CLARIFICATION", text: "Which amount should Payblo use? Name one." });
+    issues.push({ kind: "NEEDS_CLARIFICATION", field: "amount", text: "Which amount should Payblo use? Name one." });
   }
   if (speech.currency === "DOLLARS") {
     const shown = speech.unresolvedWhole ?? "that";
     issues.push({
-      kind: "NEEDS_CLARIFICATION",
+      kind: "NEEDS_CLARIFICATION", field: "currency",
       text: `${shown} dollars is not a settlement asset. Say USDC or INR.`,
     });
   }
@@ -1000,11 +1119,13 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
     lower,
     /\b(?:fee(?:\s+of|\s+at\s+most|\s+under|\s+below|\s+no\s+more\s+than)?|max(?:imum)?\s+fee)\s+(-?\d[\d,]*(?:\.\d+)?)\s*usdc\b/i,
     issues,
+    "fee",
   );
   const debitCap = ceiling(
     lower,
     /\b(?:spend|debit)\s+(?:at most|no more than)\s+(-?\d[\d,]*(?:\.\d+)?)\s*usdc\b/i,
     issues,
+    "debit",
   );
   const claimed = [fee, debitCap].filter((item) => item !== null);
 
@@ -1017,10 +1138,10 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
 
   const same = /\bsame\s+amount\s+as\s+(?:my\s+)?last\s+payment\b/.test(lower);
   if (same && (usdc.length > 0 || inr.length > 0)) {
-    issues.push({ kind: "CONFLICT", text: "The instruction names both a new amount and the last payment." });
+    issues.push({ kind: "CONFLICT", field: "amount", text: "The instruction names both a new amount and the last payment." });
   } else if (same) {
     if (input.lastPayment === null) {
-      issues.push({ kind: "NEEDS_CLARIFICATION", text: "There is no last payment in this session to copy." });
+      issues.push({ kind: "NEEDS_CLARIFICATION", field: "amount", text: "There is no last payment in this session to copy." });
     } else {
       draft.amountUsdc = input.lastPayment.amountUsdc;
       draft.amountInrPaise = input.lastPayment.amountInrPaise;
@@ -1030,18 +1151,18 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
     const usdcValues = [...new Set(usdc.map((item) => item.amount))];
     const inrValues = [...new Set(inr.map((item) => item.amount))];
     if (usdcValues.length > 1) {
-      issues.push({ kind: "CONFLICT", text: "The instruction names two different USDC amounts." });
+      issues.push({ kind: "CONFLICT", field: "amount", text: "The instruction names two different USDC amounts." });
     } else if (usdcValues[0] !== undefined) {
       draft.amountUsdc = amountToDecimalString(usdcValues[0]);
     }
     if (inrValues.length > 1) {
-      issues.push({ kind: "CONFLICT", text: "The instruction names two different INR amounts." });
+      issues.push({ kind: "CONFLICT", field: "amount", text: "The instruction names two different INR amounts." });
     } else if (inrValues[0] !== undefined) {
       draft.amountInrPaise = amountToDecimalString(inrValues[0]);
     }
     if (draft.amountUsdc !== null && draft.amountInrPaise !== null) {
       issues.push({
-        kind: "CONFLICT",
+        kind: "CONFLICT", field: "amount",
         text: "The instruction names both a USDC amount and an INR amount. Payblo will not invent a rate that joins them.",
       });
       draft.amountUsdc = null;
@@ -1061,7 +1182,7 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
     const count = BigInt(expiry[1]);
     const seconds = expiry[2].startsWith("m") ? count * 60n : count;
     if (seconds <= 0n || seconds > MAX_EXPIRY_SECONDS) {
-      issues.push({ kind: "INVALID", text: "Expiry must be from 1 second to 15 minutes." });
+      issues.push({ kind: "INVALID", field: "expiry", text: "Expiry must be from 1 second to 15 minutes." });
       draft.expirySeconds = null;
     } else {
       draft.expirySeconds = amountToDecimalString(seconds);
@@ -1071,7 +1192,7 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
 
   const preference = preferenceFromPrompt(lower);
   if (preference !== null && "conflict" in preference) {
-    issues.push({ kind: "CONFLICT", text: preference.conflict });
+    issues.push({ kind: "CONFLICT", field: "preference", text: preference.conflict });
   } else if (preference !== null) {
     draft.preference = preference.preference;
     draft.preferenceSource = "EXPLICIT_PROMPT";
@@ -1080,14 +1201,14 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
 
   const names = recipientNames(prompt);
   if (names.length > 1) {
-    issues.push({ kind: "UNSUPPORTED", text: "A payment can have one recipient." });
+    issues.push({ kind: "UNSUPPORTED", field: "recipient", text: "A payment can have one recipient." });
   } else if (names.length === 1 && names[0] !== undefined) {
     const resolved = resolveContact(names[0], input.contacts);
     if (!resolved.ok && resolved.reason === "AMBIGUOUS") {
-      issues.push({ kind: "AMBIGUOUS", text: `More than one contact is named ${names[0]}. Pick one.` });
+      issues.push({ kind: "AMBIGUOUS", field: "recipient", text: `More than one contact is named ${names[0]}. Pick one.` });
     } else if (!resolved.ok) {
       issues.push({
-        kind: "NEEDS_CLARIFICATION",
+        kind: "NEEDS_CLARIFICATION", field: "recipient",
         text: `Save ${names[0]} as a contact first. The draft does not keep a UPI.`,
       });
     } else {
@@ -1098,6 +1219,10 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
 
   applySelection(draft, input, issues);
   applyForm(draft, input, issues);
+  if (assetIssue !== null) {
+    draft.amountUsdc = null;
+    draft.amountInrPaise = null;
+  }
   if (draft.amountUsdc === null && draft.amountInrPaise === null && !issues.some((issue) => issue.kind === "CONFLICT")) {
     issues.push({ kind: "NEEDS_CLARIFICATION", text: "How much should Payblo send, in USDC or INR?" });
   }
@@ -1110,7 +1235,7 @@ export function compilePaymentDraft(input: CompileInput): CompileResult {
   if (draft.preferenceSource === "DEFAULT" && !draft.notes.some((note) => note.startsWith("Preference defaults"))) {
     draft.notes = ["Preference defaults to Balanced.", ...draft.notes].slice(0, 8);
   }
-  return { draft, modelStatus: "NONE", speech };
+  return { draft, modelStatus: "NONE", speech, recipient: names.length === 1 ? names[0]! : null };
 }
 
 /**
@@ -1129,12 +1254,13 @@ function applySelection(draft: PaymentDraft, input: CompileInput, issues: DraftI
   if (input.selectedContactId === null) return;
   const selected = input.contacts.find((contact) => contact.id === input.selectedContactId);
   if (selected === undefined) {
-    issues.push({ kind: "AMBIGUOUS", text: "The selected contact is not in this session." });
+    issues.push({ kind: "AMBIGUOUS", field: "recipient", text: "The selected contact is not in this session." });
     return;
   }
   if (draft.contactId !== null && draft.contactId !== selected.id) {
     issues.push({
       kind: "CONFLICT",
+      field: "recipient",
       text: `The prompt names ${draft.contactName ?? "someone else"}, but ${selected.name} is selected.`,
     });
     return;
@@ -1161,7 +1287,7 @@ function applyForm(draft: PaymentDraft, input: CompileInput, issues: DraftIssue[
   if (form.contactId !== null) {
     const selected = input.contacts.find((contact) => contact.id === form.contactId);
     if (selected === undefined) {
-      issues.push({ kind: "AMBIGUOUS", text: "The form contact is not in this session." });
+      issues.push({ kind: "AMBIGUOUS", field: "recipient", text: "The form contact is not in this session." });
     } else if (draft.contactId !== null && draft.contactId !== selected.id) {
       issues.push({
         kind: "CONFLICT",
@@ -1182,13 +1308,13 @@ function applyForm(draft: PaymentDraft, input: CompileInput, issues: DraftIssue[
       const current = draft[field];
       const next = amountToDecimalString(parsed.amount);
       if (current !== null && current !== next) {
-        issues.push({ kind: "CONFLICT", text: "The form amount and the prompt amount disagree." });
+        issues.push({ kind: "CONFLICT", field: "amount", text: "The form amount and the prompt amount disagree." });
       } else {
         draft.amountUsdc = form.currency === "USDC" ? next : draft.amountUsdc;
         draft.amountInrPaise = form.currency === "INR" ? next : draft.amountInrPaise;
         if (draft.amountUsdc !== null && draft.amountInrPaise !== null) {
           issues.push({
-            kind: "CONFLICT",
+            kind: "CONFLICT", field: "amount",
             text: "The form and the prompt name both a USDC amount and an INR amount.",
           });
         }
@@ -1355,12 +1481,12 @@ export async function compileWithModel(
       }),
     ]);
     const parsed = parseModelDraft(text);
-    if (!parsed.ok) return { draft: local.draft, modelStatus: "REJECTED", speech: local.speech };
-    return { draft: applyModelFill(local.draft, parsed.value, input.contacts), modelStatus: "ACCEPTED", speech: local.speech };
+    if (!parsed.ok) return { ...local, modelStatus: "REJECTED" };
+    return { ...local, draft: applyModelFill(local.draft, parsed.value, input.contacts), modelStatus: "ACCEPTED" };
   } catch (error) {
     const name = error instanceof Error ? error.name : "";
     const modelStatus = name === "AbortError" || name === "TimeoutError" ? "TIMEOUT" : "UNAVAILABLE";
-    return { draft: local.draft, modelStatus, speech: local.speech };
+    return { ...local, modelStatus };
   } finally {
     clearTimeout(timer);
   }
@@ -1555,15 +1681,23 @@ export function reviewPayment(
  * Errors:
  *   ProtocolError INVALID_POLICY - If the review is incomplete or the recipient is empty.
  */
+/** Builds the existing raw-recipient submission. Inputs: review, recipient, idempotencyKey - Reviewed terms and key.
+ * Returns: Raw-recipient intent. Errors: ProtocolError if incomplete. */
+export function toIntentRequest(review: PaymentReview, recipient: string, idempotencyKey: string): IntentSubmission & { recipient: string };
+/** Builds a server-resolved submission. Inputs: review, recipient, idempotencyKey - Reviewed terms and destination reference.
+ * Returns: Intent submission. Errors: ProtocolError if incomplete. */
+export function toIntentRequest(review: PaymentReview, recipient: string | SavedDestination, idempotencyKey: string): IntentSubmission;
 export function toIntentRequest(
   review: PaymentReview,
-  recipient: string,
+  recipient: string | SavedDestination,
   idempotencyKey: string,
 ): IntentSubmission {
   if (!review.readyToAuthorize || review.maxDebitUsdc === null || review.maxFeeUsdc === null || review.minInrPaise === null || review.settlementAsset === null || review.deadlineSeconds === null) {
     throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Draft is not ready to authorize");
   }
-  if (recipient.trim() === "" || idempotencyKey.trim() === "") {
+  if ((typeof recipient === "string" ? recipient.trim() === "" :
+      "contactId" in recipient ? recipient.contactId.trim() === "" || !Number.isSafeInteger(recipient.contactVersion) || recipient.contactVersion < 1
+        : recipient.paymentRequestId.trim() === "") || idempotencyKey.trim() === "") {
     throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Recipient and idempotency key are required");
   }
   if (!RISK_PREFERENCES.includes(review.preference)) {
@@ -1571,7 +1705,7 @@ export function toIntentRequest(
   }
   return {
     idempotencyKey: idempotencyKey.trim(),
-    recipient: recipient.trim(),
+    ...(typeof recipient === "string" ? { recipient: recipient.trim() } : recipient),
     settlementAsset: review.settlementAsset,
     maxDebitUsdc: amountToDecimalString(review.maxDebitUsdc),
     maxFeeUsdc: amountToDecimalString(review.maxFeeUsdc),

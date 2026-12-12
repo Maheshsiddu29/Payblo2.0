@@ -1,6 +1,7 @@
 import { keccak256, toBytes, type Hex } from "viem";
-import { type RiskPreference } from "@payblo/shared";
+import { type ConversationIntent, type RiskPreference } from "@payblo/shared";
 import { type RiskProfile } from "../market/auction.ts";
+import type { CandidateHistory, PaymentModelContext } from "../memory.ts";
 
 export const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 export const JEV_QUESTION_ID = "settlement";
@@ -48,6 +49,8 @@ export type ClosedCandidate = {
   availableCollateralUsdc: bigint;
   reportedFiatLiquidityPaise: bigint;
   quoteAgeSeconds: bigint;
+  /** Verified vault history for this settler, when memory was supplied. */
+  history?: CandidateHistory;
 };
 
 export type JevTransportRequest = {
@@ -82,6 +85,53 @@ export type JevFailure = {
 };
 
 export type JevCallResult = JevSuccess | JevFailure;
+
+const VOICE_QUESTION_ID = "conversation";
+const VOICE_CRITERIA: Record<ConversationIntent, string> = {
+  PAYMENT_INTENT: "The user wants to send a new outgoing payment.",
+  REQUEST_INTENT: "The user wants someone else to send money or wants to request money.",
+  UPDATE_DRAFT: "The user wants to edit a previously discussed payment draft.",
+  GENERAL_CONVERSATION: "Greeting, thanks, capabilities, or unrelated conversation.",
+  CLARIFICATION: "Question about what was heard, fees, a rate, or the recipient's amount.",
+  AGENT_QUESTION: "Question about the settler, agent choice, or its reason.",
+  PAYMENT_HISTORY_QUESTION: "Question about a past payment or payment history.",
+  CONFIRMATION: "The user appears to affirm a pending payment preview.",
+  CANCELLATION: "The user appears to ask to stop or cancel a payment.",
+  UNKNOWN: "There is too little evidence to choose any other option.",
+};
+
+/**
+ * Classifies a bounded, finalized voice utterance with the existing JEV Choice transport.
+ *
+ * Inputs:
+ *   config - Server-only JEV settings.
+ *   input - Redacted utterance and draft field-presence flags.
+ *   transport - Existing provider transport or test fixture.
+ *
+ * Returns: An advisory intent label, or null for an unavailable provider.
+ *
+ * Errors: None. Low confidence abstains and service errors stay distinct.
+ */
+export async function interpretConversation(
+  config: JevConfig,
+  input: { utterance: string; hasDraft: boolean; missingAmount: boolean; missingRecipient: boolean },
+  transport: JevTransport = fetchJevTransport,
+): Promise<ConversationIntent | null> {
+  if (!config.enabled || config.apiKey === null) return null;
+  const utterance = input.utterance
+    .replace(/\S*@\S+|0x[0-9a-f]{8,}|\b\d[\d,.-]*\b/gi, "[redacted]")
+    .replace(/\b(to|from)\s+(?:my\s+)?(?!send\b|pay\b|request\b|receive\b|transfer\b|the\b|a\b|make\b)([\p{L}][\p{L}'-]*(?:\s+[\p{Lu}][\p{L}'-]*)?)/gu, "$1 [contact]")
+    .replace(/(?<!^|[.!?]\s)\b\p{Lu}\p{Ll}{1,32}\b/gu, "[name]");
+  const state = { ...input, utterance };
+  const { UNKNOWN: abstain, ...criteria } = VOICE_CRITERIA;
+  const { body } = buildChoiceRequest(config.model, VOICE_QUESTION_ID, state,
+    "Classify what the customer is asking in state.utterance. Use the current draft flags only to disambiguate a follow-up.",
+    { ...criteria, [ABSTAIN]: abstain });
+  const result = await askJev({ ...config, timeoutMs: Math.min(config.timeoutMs, 900) }, body, transport, Object.keys(criteria), VOICE_QUESTION_ID);
+  if (!result.ok) return null;
+  return result.confidenceBps >= 6_500n && Object.hasOwn(VOICE_CRITERIA, result.choice)
+    ? result.choice as ConversationIntent : "UNKNOWN";
+}
 
 /**
  * Reads JEV settings from the environment.
@@ -153,6 +203,8 @@ export const fetchJevTransport: JevTransport = async (request) => {
  *   model - Model id or alias sent in the request.
  *   preference - Customer risk preference from the intent.
  *   candidates - Eligible quotes with opaque local ids. This does not add quotes.
+ *   payment - Optional minimized payment facts: saved preference, recipient pattern and amount flag
+ *   codes. No recipient, owner or amount history. Omitted, the request is unchanged.
  *
  * Returns:
  *   body - Canonical JSON request.
@@ -164,8 +216,10 @@ export function buildModelRequest(
   model: string,
   preference: RiskPreference,
   candidates: readonly ClosedCandidate[],
+  payment?: PaymentModelContext,
 ): { body: string; candidateSetHash: Hex } {
   const criteria: Record<string, string> = {};
+  const withHistory = candidates.some((candidate) => candidate.history !== undefined);
   const stateCandidates = candidates.map((candidate) => {
     criteria[candidate.localId] = describeCandidate(candidate);
     return candidateState(candidate);
@@ -185,7 +239,9 @@ export function buildModelRequest(
       availableCollateralUsdc: "trusted_state",
       reportedFiatLiquidityPaise: "reported_simulated",
       quoteAgeSeconds: "measured",
+      ...(withHistory ? { history: "vault_attested_terminal_attempts" } : {}),
     },
+    ...(payment ? { payment: { ...payment } } : {}),
   };
   const built = buildChoiceRequest(model, JEV_QUESTION_ID, state, [
     "Choose the best settlement candidate in `candidates` for `customerRiskPreference`.",
@@ -195,6 +251,14 @@ export function buildModelRequest(
     "reportedFiatLiquidityPaise is simulated demo liquidity, not a bank balance.",
     "estimatedSettlementLatencyMs is not measured.",
     "Choose ABSTAIN when none of the candidates should be proposed.",
+    ...(withHistory || payment
+      ? [
+        "history counts come from vault-attested terminal attempts only; pending and unknown attempts are unresolved, not failures.",
+        "Treat INSUFFICIENT_EVIDENCE or few terminalSamples as weak evidence. WORSENING means recent final failures rose materially.",
+        "payment fields are context, not authorization, and never change limits.",
+        "payment.purposePreference is the customer's explicit preference for this purpose, for example reliability for tuition; it does not override customerRiskPreference.",
+      ]
+      : []),
   ].join(" "), criteria);
   return { body: built.body, candidateSetHash: built.stateHash };
 }
@@ -341,10 +405,11 @@ export function describeCandidate(candidate: ClosedCandidate): string {
  *
  * Returns:
  *   JSON-ready fields. Amounts are decimal strings. Settlement latency is null.
+ *   History counts are added only when the candidate carries history.
  *
  * Errors: None.
  */
-function candidateState(candidate: ClosedCandidate): Record<string, string | null> {
+function candidateState(candidate: ClosedCandidate): Record<string, unknown> {
   return {
     id: candidate.localId,
     amountInrPaise: candidate.amountInrPaise.toString(10),
@@ -357,6 +422,7 @@ function candidateState(candidate: ClosedCandidate): Record<string, string | nul
     availableCollateralUsdc: candidate.availableCollateralUsdc.toString(10),
     reportedFiatLiquidityPaise: candidate.reportedFiatLiquidityPaise.toString(10),
     quoteAgeSeconds: candidate.quoteAgeSeconds.toString(10),
+    ...(candidate.history ? { history: { ...candidate.history } } : {}),
   };
 }
 

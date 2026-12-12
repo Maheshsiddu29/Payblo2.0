@@ -1,16 +1,11 @@
-import type { ReactNode } from "react";
 import { PaymentAssistant } from "../components/payment-assistant";
 
 /**
- * Customer payment page.
- *
- * Inputs: none.
- *
- * Returns:
- *   The conversational payment assistant.
- *
- * Errors: None.
+ * Opens the requested workspace section.
+ * Inputs: searchParams - Optional section in the URL.
+ * Returns: The integrated payment workspace. Errors: None.
  */
-export default function HomePage(): ReactNode {
-  return <PaymentAssistant />;
+export default async function HomePage({ searchParams }: { searchParams: Promise<{ view?: string | string[] }> }) {
+  const { view } = await searchParams;
+  return <PaymentAssistant initialView={typeof view === "string" ? view : "payments"} />;
 }

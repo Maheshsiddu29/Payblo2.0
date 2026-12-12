@@ -465,6 +465,7 @@ export async function observeRange(
       }
     }
 
+    const terminalTimes = new Map<Bytes32, { number: bigint; timestamp: bigint }>();
     let decoded = 0;
     let applied = 0;
     let unresolved = 0;
@@ -489,6 +490,26 @@ export async function observeRange(
       }
 
       const observation = toObservation(event, link.intentId, link.ownerAddress, chainId, vault, log);
+      if (event.name === "Settled" || event.name === "FinalFailureRecorded") {
+        const hash = observation.blockHash;
+        let terminalBlock = terminalTimes.get(hash);
+        if (terminalBlock === undefined) {
+          const block = await client.getBlock({ blockHash: hash });
+          if (block.hash?.toLowerCase() !== hash || block.number !== observation.blockNumber ||
+              typeof block.timestamp !== "bigint" || block.timestamp <= 0n) {
+            throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Terminal event block time could not be verified");
+          }
+          terminalBlock = { number: block.number, timestamp: block.timestamp };
+          terminalTimes.set(hash, terminalBlock);
+        }
+        if (terminalBlock.number !== observation.blockNumber) {
+          throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Terminal event block number conflicts with its hash");
+        }
+        observation.terminalEvidence = {
+          timestampSeconds: terminalBlock.timestamp,
+          debitUsdc: event.settledDebitUsdc ?? null,
+        };
+      }
       const result = await applyChainObservation(tx, observation);
       if (result.applied) applied += 1;
     }

@@ -5,7 +5,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { keccak256, toBytes } from "viem";
 import { ALPHA, BETA, agentState, createSettler, settlerNamehash, type QuoteRequest, type SettlerAgent } from "../src/agents/settler.ts";
 import { assertLiveState, runAuction, type TrustedSnapshot } from "../src/agents/coordinator.ts";
-import { loadJevConfig, type JevConfig, type JevTransport } from "../src/intelligence/jev.ts";
+import { interpretConversation, loadJevConfig, type JevConfig, type JevTransport } from "../src/intelligence/jev.ts";
 
 const NOW = 1_700_000_000n;
 const KEY = "typesafe-test-key";
@@ -483,3 +483,47 @@ function freshFrom(world: { alpha: SettlerAgent; beta: SettlerAgent; order: Orde
     ]),
   };
 }
+
+/**
+ * Verifies advisory classification with a closed result, a bounded request and redacted inputs.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - A request exposed private text or an invalid choice was accepted.
+ */
+async function voiceInterpretation(): Promise<void> {
+  const config = loadJevConfig({ JEV_ENABLED: "true", TYPESAFE_API_KEY: KEY, JEV_TIMEOUT_MS: "2000" });
+  const input = {
+    utterance: "Could you ask for 100 from Mom at mom@fixture? Wallet 0x1234567812345678.",
+    hasDraft: true, missingAmount: false, missingRecipient: true,
+  };
+  const transport: JevTransport = async (request) => {
+    assert.equal(request.timeoutMs, 900);
+    assert.equal(request.authorization, `Bearer ${KEY}`);
+    assert.doesNotMatch(request.body, /\b100\b|Mom|@fixture|0x12345678|typesafe-test-key/i);
+    assert.match(request.body, /REQUEST_INTENT/);
+    const proposed = JSON.parse(request.body) as { questions: { conversation: { criteria: Record<string, string> } } };
+    const keys = Object.keys(proposed.questions.conversation.criteria);
+    assert.ok(keys.includes("ABSTAIN"));
+    const probabilities = Object.fromEntries(keys.map((key) => [key, key === "REQUEST_INTENT" ? 0.9 : key === "ABSTAIN" ? 0.1 : 0]));
+    return {
+      status: 200,
+      body: JSON.stringify({
+        model: "jev-latest",
+        usage: { input_tokens: 80, output_tokens: 10 },
+        answers: { conversation: { type: "choice", choice: "REQUEST_INTENT", confidence: 0.85, probabilities } },
+      }),
+    };
+  };
+  assert.equal(await interpretConversation(config, input, transport), "REQUEST_INTENT");
+  assert.equal(await interpretConversation({ ...config, enabled: false }, input, () => Promise.reject(new Error("Disabled configured transport should not be reached"))), null);
+  const timeout: JevTransport = () => Promise.reject(new DOMException("provider details", "TimeoutError"));
+  assert.equal(await interpretConversation(config, input, timeout), null);
+  const invalid: JevTransport = async () => ({ status: 200, body: '{"tool_calls":[{"execute":true}]}' });
+  assert.equal(await interpretConversation(config, input, invalid), null);
+}
+
+test("voice interpretation returns only a bounded, redacted advisory category", voiceInterpretation);

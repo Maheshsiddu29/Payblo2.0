@@ -179,6 +179,8 @@ export type DecodedVaultEvent = {
   ownerAddress: Address | null;
   /** Debit ceiling, present only on OrderCreated. Carried for the authorization check. */
   maxDebitUsdc: bigint | null;
+  /** Actual debit emitted by Settled, not the authorization ceiling. */
+  settledDebitUsdc?: bigint;
   /** False when this event's own args do not name an attempt, so the stored value must stay. */
   setsAttempt: boolean;
   /** False when this event's own args do not name a settler, so the stored value must stay. */
@@ -380,6 +382,10 @@ export function decodeVaultLog(log: Log): DecodedVaultEvent | null {
     terminalFailureVerified: effect.terminalFailureVerified,
     ownerAddress,
     maxDebitUsdc,
+    ...(decoded.eventName === "Settled" ? {
+      settledDebitUsdc: expectBigint(args.principalUsdc, decoded.eventName, "principalUsdc")
+        + expectBigint(args.feeUsdc, decoded.eventName, "feeUsdc"),
+    } : {}),
     setsAttempt: effect.setsAttempt,
     setsSettler: effect.setsSettler,
     setsProviderRefHash: effect.setsProviderRefHash,

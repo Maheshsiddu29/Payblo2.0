@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { PrivateKey, Status, TopicMessageSubmitTransaction, TransactionReceiptQuery, TransactionRecordQuery, type TransactionReceipt, type TransactionRecord, type TransactionResponse } from "@hiero-ledger/sdk";
 import { keccak256, toBytes } from "viem";
 import { SelectionMode } from "@payblo/shared";
 import type { AuctionDecision } from "../src/agents/coordinator.ts";
 import type { TreasuryDecision } from "../src/agents/treasury.ts";
 import {
   HCS_SCHEMA_VERSION,
+  MAX_HCS_MESSAGE_BYTES,
   HcsError,
   SMOKE_LABEL,
   auditEventFromAuction,
   auditEventFromTreasury,
   createAuditEvent,
+  hederaTopicTransport,
   loadHcsConfig,
   memoryJournal,
   publishAfterSettlement,
@@ -354,3 +357,105 @@ test("the smoke event is labelled and is not a settlement", () => {
   assert.equal(parsed.transactionHash, null);
   assert.equal(parsed.eventType, "AUCTION_DECISION");
 });
+
+/**
+ * Tests the inclusive HCS byte boundary for the two Payblo payment receipt shapes.
+ * Inputs: None. Returns: Nothing. Errors: AssertionError for an off-by-one size limit.
+ */
+function checkReceiptByteBoundary(): void {
+  const common = {
+    decisionId: DECISION, orderId: ORDER, ensNamehash: ENS, inputStateHash: INPUT,
+    candidateSetHash: CANDIDATES, deterministicCandidateId: CANDIDATES, selectedCandidateId: TX,
+    selectionMode: "JEV_ASSISTED", policyResult: "PASSED", modelId: "m",
+    recordedAt: NOW, label: null,
+  };
+  for (const shape of [
+    { eventType: "AUCTION_DECISION", executionStatus: "NOT_EXECUTED", transactionHash: null, modelLatencyMs: "9".repeat(38) },
+    { eventType: "SETTLEMENT_CONFIRMED", executionStatus: "EXECUTED", transactionHash: TX, modelLatencyMs: "9".repeat(12) },
+  ]) {
+    const minimum = serializeAuditEvent(createAuditEvent({ ...common, ...shape })).bytes.length;
+    const limitModel = "m".repeat(1 + MAX_HCS_MESSAGE_BYTES - minimum);
+    const atLimit = createAuditEvent({ ...common, ...shape, modelId: limitModel });
+    assert.equal(serializeAuditEvent(atLimit).bytes.length, 1024);
+    assert.throws(
+      () => serializeAuditEvent(createAuditEvent({ ...common, ...shape, modelId: limitModel + "m" })),
+      { code: "MESSAGE_TOO_LARGE" },
+    );
+  }
+}
+test("decision and settlement receipts accept 1024 bytes and reject 1025", checkReceiptByteBoundary);
+
+/**
+ * Holds one send open while the same event is offered for publication again.
+ * Inputs: None. Returns: Nothing. Errors: AssertionError if a concurrent call starts another send.
+ */
+async function checkConcurrentPublication(): Promise<void> {
+  let finish!: (receipt: Awaited<ReturnType<HcsTransport>>) => void;
+  const response = new Promise<Awaited<ReturnType<HcsTransport>>>((resolve) => { finish = resolve; });
+  let sends = 0;
+  const input = {
+    event: auditEventFromAuction(auction(), ENS, "PASSED"),
+    config: CONFIG,
+    journal: memoryJournal(),
+    /** Holds the fake network response until the competing caller reads the fence. */
+    async transport() {
+      sends += 1;
+      return response;
+    },
+  };
+  const first = publishAudit(input);
+  const duplicate = await publishAudit({ ...input, confirmRetry: true });
+  finish({ transactionId: "0.0.100@1700000000.000000001", sequenceNumber: "1", consensusTimestamp: null, outcome: "CONSENSUS" });
+  assert.equal(duplicate.status, "PENDING");
+  assert.equal((await first).status, "SUBMITTED");
+  assert.equal(sends, 1);
+}
+test("concurrent duplicate publications share the send fence even with retry requested", checkConcurrentPublication);
+
+/**
+ * Mocks SDK I/O to exercise real transport mapping and a lost acknowledgement without broadcasting.
+ * Inputs: t - Test context. Returns: Nothing. Errors: AssertionError on receipt or resend mistakes.
+ */
+async function checkSdkReceipts(t: import("node:test").TestContext): Promise<void> {
+  let status = Status.Success;
+  let lost = false;
+  let attemptedId: string | null = null;
+  /** Captures the exact frozen transaction ID and returns a mock precheck acknowledgement. */
+  function execute(this: TopicMessageSubmitTransaction): Promise<TransactionResponse> {
+    attemptedId = this.transactionId?.toString() ?? null;
+    if (lost) return Promise.reject(new Error("Submit acknowledgement lost"));
+    return Promise.resolve({
+      /** Supplies an explicit receipt query so the convenience resend method stays unused. */
+      getReceiptQuery: () => new TransactionReceiptQuery(),
+      /** Supplies the independent record query. */
+      getRecordQuery: () => new TransactionRecordQuery(),
+    } as TransactionResponse);
+  }
+  const sends = t.mock.method(TopicMessageSubmitTransaction.prototype, "execute", execute);
+  t.mock.method(TransactionReceiptQuery.prototype, "execute", async (): Promise<TransactionReceipt> =>
+    ({ status, topicSequenceNumber: 1n }) as unknown as TransactionReceipt);
+  const recordReads = t.mock.method(TransactionRecordQuery.prototype, "execute", async (): Promise<TransactionRecord> =>
+    ({ consensusTimestamp: null }) as unknown as TransactionRecord);
+  const transport = hederaTopicTransport({ accountId: "0.0.123", privateKey: PrivateKey.generateECDSA().toStringDer() });
+  const request = { ...CONFIG, message: new Uint8Array([1]) };
+  const confirmed = await transport(request);
+  assert.equal(confirmed.outcome, "CONSENSUS");
+  assert.equal(confirmed.sequenceNumber, "1");
+  assert.equal(confirmed.transactionId, attemptedId);
+
+  status = Status.Ok;
+  const precheckOnly = await transport(request);
+  assert.equal(precheckOnly.outcome, "UNKNOWN");
+  assert.equal(precheckOnly.sequenceNumber, null);
+  assert.equal(recordReads.mock.callCount(), 1);
+
+  lost = true;
+  const input = { event: auditEventFromAuction(auction(), ENS, "PASSED"), config: CONFIG, journal: memoryJournal(), transport };
+  const ambiguous = await publishAudit(input);
+  assert.equal(ambiguous.status, "AMBIGUOUS");
+  assert.equal(ambiguous.transactionId, attemptedId);
+  assert.ok(ambiguous.transactionId);
+  assert.equal((await publishAudit({ ...input, confirmRetry: true })).status, "AMBIGUOUS");
+  assert.equal(sends.mock.callCount(), 3);
+}
+test("SDK success is consensus, precheck OK is ambiguous and a lost send is fenced by transaction ID", checkSdkReceipts);

@@ -7,7 +7,7 @@
  */
 
 import { keccak256, toBytes } from "viem";
-import { type PaymentDraft, type PaymentReview, type SpeechPrep } from "./payment-draft.ts";
+import { formatRupees, formatUsdc, type PaymentDraft, type PaymentReview, type SpeechPrep } from "./payment-draft.ts";
 
 /** Silence after which a finalized utterance is submitted. Milliseconds. */
 export const VOICE_SILENCE_MS = 1_200;
@@ -20,6 +20,21 @@ export const HIGH_VALUE_USDC = 1_000_000_000n;
 
 /** EX-02 and EX-03 are unresolved, so voice cannot start a live payout. */
 export const LIVE_PAYOUT_ENABLED = false;
+
+export const CONVERSATION_INTENT = {
+  PAYMENT_INTENT: "PAYMENT_INTENT",
+  REQUEST_INTENT: "REQUEST_INTENT",
+  UPDATE_DRAFT: "UPDATE_DRAFT",
+  GENERAL_CONVERSATION: "GENERAL_CONVERSATION",
+  CLARIFICATION: "CLARIFICATION",
+  AGENT_QUESTION: "AGENT_QUESTION",
+  PAYMENT_HISTORY_QUESTION: "PAYMENT_HISTORY_QUESTION",
+  CONFIRMATION: "CONFIRMATION",
+  CANCELLATION: "CANCELLATION",
+  UNKNOWN: "UNKNOWN",
+} as const;
+
+export type ConversationIntent = keyof typeof CONVERSATION_INTENT;
 
 export const VoiceState = {
   IDLE: "IDLE",
@@ -80,6 +95,7 @@ export type VoiceSession = {
 export type VoiceEvent =
   | { type: "START_LISTENING" }
   | { type: "STOP" }
+  | { type: "CANCEL"; submissionPending: boolean }
   | { type: "MIC_DENIED" }
   | { type: "INTERIM" }
   | { type: "SPEAK_START" }
@@ -105,13 +121,14 @@ export type VoiceEvent =
  *
  * Inputs:
  *   sessionId - Id for this browser tab. It is not a wallet.
+ *   paidContactIds - Contacts with verified payments in this tab.
  *
  * Returns:
  *   An IDLE session. executionStarted is false.
  *
  * Errors: None.
  */
-export function createVoiceSession(sessionId: string): VoiceSession {
+export function createVoiceSession(sessionId: string, paidContactIds: readonly string[] = []): VoiceSession {
   return {
     state: "IDLE",
     sessionId,
@@ -130,7 +147,7 @@ export function createVoiceSession(sessionId: string): VoiceSession {
     confirmExpiresAt: null,
     idempotencyKey: null,
     submittedHash: null,
-    paidContactIds: [],
+    paidContactIds,
     intentId: null,
     executionStarted: false,
     message: null,
@@ -198,10 +215,42 @@ export function reduceVoice(session: VoiceSession, event: VoiceEvent): VoiceSess
     const stopped = session.state === "LISTENING" ? move(session, "IDLE") : null;
     return stopped === null ? session : { ...stopped, message: "Voice mode is off." };
   }
+  if (event.type === "CANCEL") return cancelPreview(session, event.submissionPending);
   if (event.type === "FINAL") return applyFinal(session, event);
   if (event.type === "SPOKEN") return applySpoken(session, event);
   if (event.type === "CONFIRM") return applyConfirm(session, event);
   return applyWallet(session, event);
+}
+
+/**
+ * Revokes the preview and leaves any already-submitted intent available for reconciliation.
+ *
+ * Inputs:
+ *   session - Current payment conversation.
+ *   submissionPending - True when the wallet result may still arrive.
+ *
+ * Returns: A conversation without voice approval authority.
+ *
+ * Errors: None.
+ */
+function cancelPreview(session: VoiceSession, submissionPending: boolean): VoiceSession {
+  const awaitingResult = submissionPending && session.state === "AUTHORIZING_WALLET";
+  const preserveOutcome = awaitingResult || session.state === "COMPLETED" || session.state === "NEEDS_RECONCILIATION";
+  return {
+    ...session,
+    state: preserveOutcome ? session.state : "CANCELLED",
+    // The wallet result still needs the attempted draft and its original binding.
+    draft: awaitingResult ? session.draft : null,
+    previewHash: awaitingResult ? session.previewHash : null,
+    review: null,
+    spokenSummary: null,
+    requestUtteranceId: null,
+    nonce: null,
+    usedNonce: null,
+    confirmExpiresAt: null,
+    idempotencyKey: null,
+    message: preserveOutcome ? session.message : "Request cancelled.",
+  };
 }
 
 /**
@@ -221,7 +270,7 @@ function applyFinal(session: VoiceSession, event: Extract<VoiceEvent, { type: "F
   if (session.speaking) return { ...session, seenFinalIds: [...session.seenFinalIds, event.id] };
   if (event.text.trim() === "") return { ...session, seenFinalIds: [...session.seenFinalIds, event.id] };
   const seen = [...session.seenFinalIds, event.id];
-  if (session.state === "AWAITING_CONFIRMATION" && isConfirmAttempt(event.text) && !isNewPayment(event.text)) {
+  if (session.state === "AWAITING_CONFIRMATION" && !event.speech.cancelled && isConfirmAttempt(event.text) && !isNewPayment(event.text)) {
     return applyConfirm({ ...session, seenFinalIds: seen }, {
       type: "CONFIRM",
       id: event.id,
@@ -231,13 +280,10 @@ function applyFinal(session: VoiceSession, event: Extract<VoiceEvent, { type: "F
       network: event.network,
     });
   }
-  const interpreting = move(session.state === "LISTENING" || session.state === "NEEDS_CLARIFICATION" || session.state === "PREVIEW_READY" || session.state === "AWAITING_CONFIRMATION" ? session : session, "INTERPRETING");
+  const interpreting = move(session, "INTERPRETING");
   if (interpreting === null) return { ...session, seenFinalIds: seen, message: "A new instruction is not accepted in this step." };
   if (event.speech.cancelled) {
-    const cancelled = move(interpreting, "CANCELLED");
-    return cancelled === null
-      ? interpreting
-      : { ...cancelled, seenFinalIds: seen, draft: event.draft, nonce: null, message: "Cancelled. Nothing was submitted." };
+    return cancelPreview({ ...interpreting, seenFinalIds: seen }, false);
   }
   const version = session.version + 1;
   const blocked = event.draft.issues.length > 0 || !event.review.readyToAuthorize;
@@ -317,6 +363,7 @@ function applyConfirm(session: VoiceSession, event: Extract<VoiceEvent, { type: 
     return { ...session, message: "This preview is not bound." };
   }
   if (event.now > session.confirmExpiresAt) return { ...session, message: "That confirmation expired. Ask for the preview again." };
+  if (session.previewHash !== previewHash(session)) return { ...clearConfirmation(session), message: "The payment changed. Review the updated preview." };
   if (session.usedNonce === session.nonce || session.submittedHash === session.previewHash) {
     return { ...session, message: "That confirmation was already used." };
   }
@@ -440,18 +487,20 @@ function isNewPayment(text: string): boolean {
  * Errors: None.
  */
 function matchConfirm(text: string, session: VoiceSession): { ok: true } | { ok: false; reason: string } {
-  const normalized = text.trim().toLowerCase();
+  const normalized = text.trim().toLowerCase().replace(/[‘’]/g, "'");
   if (/\b(?:did you confirm|don't confirm|do not confirm|don'?t confirm|wait|don't send|do not send)\b/.test(normalized)) {
     return { ok: false, reason: "That was not a confirmation." };
   }
-  if (!/^((hey\s+(payblo|pablo)\s+)?)(yes\s+)?confirm\b/.test(normalized)) {
+  const prefix = /^(?:hey\s+(?:payblo|pablo)[,\s]+)?(?:yes[,\s]+)?confirm\b/.exec(normalized);
+  if (prefix === null || /\?\s*$/.test(normalized)) {
     return { ok: false, reason: "Say confirm to continue. A model cannot authorize this." };
   }
   const draft = session.draft;
   if (draft === null) return { ok: false, reason: "There is no draft." };
   const high = draft.amountUsdc !== null && BigInt(draft.amountUsdc) >= HIGH_VALUE_USDC;
   const fresh = draft.contactId === null || !session.paidContactIds.includes(draft.contactId);
-  if ((high || fresh) && !namesAmountAndRecipient(normalized, draft)) {
+  const details = normalized.slice(prefix[0].length).replace(/^[,\s]+|[.!\s]+$/g, "");
+  if ((high || fresh || details !== "") && !namesAmountAndRecipient(details, draft)) {
     return { ok: false, reason: "Repeat the amount and recipient. Confirm alone is not enough for this payment." };
   }
   return { ok: true };
@@ -465,19 +514,21 @@ function matchConfirm(text: string, session: VoiceSession): { ok: true } | { ok:
  *   draft - The preview being confirmed.
  *
  * Returns:
- *   True when the amount's whole units and the contact name both appear.
+ *   True when the exact amount and recipient name both appear.
  *
  * Errors: None.
  */
 function namesAmountAndRecipient(text: string, draft: PaymentDraft): boolean {
   const name = draft.contactName?.toLowerCase() ?? "";
-  if (name === "" || !text.includes(name)) return false;
-  const whole = draft.amountUsdc !== null
-    ? (BigInt(draft.amountUsdc) / 1_000_000n).toString()
-    : draft.amountInrPaise === null
-      ? ""
-      : (BigInt(draft.amountInrPaise) / 100n).toString();
-  return whole !== "" && text.includes(whole);
+  const conflictingCurrency = draft.amountUsdc !== null ? /\b(?:inr|rupees?|paise)\b|₹/i : /\b(?:usdc|usd|dollars?)\b|\$/i;
+  if (name === "" || conflictingCurrency.test(text) || /\b(?:actually|change|instead|make it|or)\b/i.test(text)) return false;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, "u").test(text)) return false;
+  const amount = draft.amountUsdc !== null
+    ? formatUsdc(BigInt(draft.amountUsdc))
+    : draft.amountInrPaise === null ? null : formatRupees(BigInt(draft.amountInrPaise));
+  const tokens = text.match(/-?\d+(?:,\d{3})*(?:\.\d+)?/g) ?? [];
+  return amount !== null && tokens.length === 1 && tokens[0]?.replace(/,/g, "").replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1") === amount;
 }
 
 /**
@@ -501,6 +552,9 @@ export function previewHash(session: VoiceSession): string | null {
     session.walletBinding ?? "",
     session.network ?? "",
     session.version.toString(),
+    session.draft?.contactId ?? "",
+    session.draft?.amountUsdc ?? "",
+    session.draft?.amountInrPaise ?? "",
     review.contactName ?? "",
     review.settlementAsset ?? "",
     review.maxDebitUsdc.toString(),

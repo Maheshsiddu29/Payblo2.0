@@ -184,6 +184,8 @@ export async function findPool(
  *   amountIn - Input in tokenIn native units. Must be positive.
  *   feeTier - Pool fee tier to route through. No other tier is substituted.
  *
+ *   blockNumber - Optional block for comparing quotes against the same pool state.
+ *
  * Returns:
  *   A quote stamped with the time it was read, for the freshness check.
  *
@@ -199,6 +201,7 @@ export async function quoteExactInputSingle(
   tokenOut: Address,
   amountIn: bigint,
   feeTier: number,
+  blockNumber?: bigint,
 ): Promise<SwapQuote> {
   if (amountIn <= 0n) {
     throw new ProtocolError(ProtocolCode.BUDGET_EXCEEDED, "amountIn must be positive");
@@ -208,6 +211,7 @@ export async function quoteExactInputSingle(
     address: UNISWAP_SEPOLIA.quoterV2,
     abi: QUOTER_V2_ABI,
     functionName: "quoteExactInputSingle",
+    blockNumber,
     args: [
       {
         tokenIn: parseAddress(tokenIn),

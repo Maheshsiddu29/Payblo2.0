@@ -1,5 +1,6 @@
 import {
   decodeAbiParameters,
+  decodeErrorResult,
   encodeFunctionData,
   keccak256,
   recoverTypedDataAddress,
@@ -7,6 +8,7 @@ import {
   toHex,
   type Hex,
 } from "viem";
+import { normalize } from "viem/ens";
 import { parseAddress, type Address, type Bytes32 } from "@payblo/shared";
 import { settlerNamehash } from "./settler.ts";
 
@@ -14,6 +16,9 @@ export const ENS_CHAIN_ID = 11_155_111n;
 export const HEDERA_CHAIN_ID = 296n;
 export const ETH_REGISTRY = "0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4" as Address;
 export const UNIVERSAL_RESOLVER = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe" as Address;
+// Sepolia’s managed proxy currently routes to an older registry tree. Use the
+// published ENSv2 deployment for this directory and check its routed resolver.
+export const ENSV2_RESOLVER = "0x24e1d8e068620b647ca097f961a61055f4f42d72" as Address;
 export const BINDING_VERSION = 1n;
 export const BINDING_PURPOSE = "payblo.settler.v1";
 export const NO_EXPIRY = (1n << 64n) - 1n;
@@ -88,6 +93,8 @@ const resolveAbi = [
   { type: "function", name: "resolve", stateMutability: "view", inputs: [{ name: "name", type: "bytes" }, { name: "data", type: "bytes" }], outputs: [{ type: "bytes" }, { type: "address" }] },
 ] as const;
 
+const resolverErrors = [{ type: "error", name: "ResolverNotFound", inputs: [{ type: "bytes" }] }] as const;
+
 const setTextAbi = [
   { type: "function", name: "setText", stateMutability: "nonpayable", inputs: [{ name: "name", type: "bytes" }, { name: "key", type: "string" }, { name: "value", type: "string" }], outputs: [] },
 ] as const;
@@ -128,6 +135,9 @@ export async function resolveIdentity(ensName: string, call: EthCall, now: bigin
   const empty = blankRecords();
   let node: Bytes32;
   try {
+    ensName = normalize(ensName);
+    if (!/^[^.]+\.payblo\.eth$/.test(ensName)) throw new Error("Name is outside the Payblo directory");
+    dnsEncode(ensName);
     node = settlerNamehash(ensName);
   } catch {
     return { ensName, ensNamehash: `0x${"00".repeat(32)}`, records: empty, parentExpiry: null, nameExpiry: null, effectiveExpiry: null, owner: null, resolver: null, reasons: ["INVALID_NAME"] };
@@ -136,19 +146,20 @@ export async function resolveIdentity(ensName: string, call: EthCall, now: bigin
   const reasons: string[] = [];
   const parentExpiry = await viewUint(call, ETH_REGISTRY, encodeFunctionData({ abi: registryAbi, functionName: "getExpiry", args: [labelId("payblo")] }), reasons);
   const sub = await viewAddress(call, ETH_REGISTRY, encodeFunctionData({ abi: registryAbi, functionName: "getSubregistry", args: ["payblo"] }), reasons);
-  const resolver = sub ? await viewAddress(call, sub, encodeFunctionData({ abi: registryAbi, functionName: "getResolver", args: [label] }), reasons) : null;
-  const owner = sub ? await viewAddress(call, sub, encodeFunctionData({ abi: registryAbi, functionName: "findOwner", args: [label] }), reasons) : null;
-  const nameExpiry = sub ? await viewUint(call, sub, encodeFunctionData({ abi: registryAbi, functionName: "getExpiry", args: [labelId(label)] }), reasons) : null;
-  if (!sub || !owner || owner === ZERO) reasons.push("NOT_REGISTERED");
+  const resolver = sub && sub !== ZERO ? await viewAddress(call, sub, encodeFunctionData({ abi: registryAbi, functionName: "getResolver", args: [label] }), reasons) : null;
+  const owner = sub && sub !== ZERO ? await viewAddress(call, sub, encodeFunctionData({ abi: registryAbi, functionName: "findOwner", args: [label] }), reasons) : null;
+  const nameExpiry = sub && sub !== ZERO ? await viewUint(call, sub, encodeFunctionData({ abi: registryAbi, functionName: "getExpiry", args: [labelId(label)] }), reasons) : null;
+  if (sub === ZERO || owner === ZERO) reasons.push("NOT_REGISTERED");
+  if (resolver === ZERO) reasons.push("NO_RESOLVER");
   const effective = effectiveExpiry(parentExpiry, nameExpiry);
   if (effective !== null && now >= effective) reasons.push("EXPIRED");
   const records = { ...empty };
-  if (resolver && resolver !== ZERO && !reasons.includes("RPC_FAILURE")) {
+  if (resolver && resolver !== ZERO && reasons.length === 0) {
     await Promise.all(IDENTITY_KEYS.map(async (key) => {
-      records[key] = await resolveText(call, ensName, node, key, reasons);
+      records[key] = await resolveText(call, ensName, node, resolver, key, reasons);
     }));
   }
-  reasons.push(...await bindingProblems(node, records, effective, now));
+  if (reasons.length === 0) reasons.push(...await bindingProblems(node, records, effective, now));
   return { ensName, ensNamehash: node, records, parentExpiry, nameExpiry, effectiveExpiry: effective, owner, resolver, reasons: [...new Set(reasons)] };
 }
 
@@ -175,25 +186,38 @@ export async function prepareRecordPlan(input: {
   const seen = new Set<string>();
   const accounts = new Set<string>();
   const bundles: { ensName: string; resolver: Address; calls: RecordCall[] }[] = [];
+  const permissions: RecordPlan["permission"][] = [];
   const sub = await viewAddress(input.call, ETH_REGISTRY, encodeFunctionData({ abi: registryAbi, functionName: "getSubregistry", args: ["payblo"] }), reasons);
   for (const bundle of input.bundles) {
-    const ensName = bundle.ensName.toLowerCase();
+    let ensName: string;
+    try {
+      ensName = normalize(bundle.ensName);
+      if (!/^[^.]+\.payblo\.eth$/.test(ensName)) throw new Error("Name is outside the Payblo directory");
+      dnsEncode(ensName);
+    } catch {
+      reasons.push("INVALID_NAME");
+      continue;
+    }
     if (seen.has(ensName)) reasons.push("DUPLICATE_NAME");
     seen.add(ensName);
     const account = bundle.records["payblo.account"] ?? "";
     if (account && accounts.has(account.toLowerCase())) reasons.push("SHARED_ACCOUNT");
     if (account) accounts.add(account.toLowerCase());
     const label = ensName.split(".")[0] ?? "";
-    const resolver = sub ? await viewAddress(input.call, sub, encodeFunctionData({ abi: registryAbi, functionName: "getResolver", args: [label] }), reasons) : null;
+    const resolver = sub && sub !== ZERO ? await viewAddress(input.call, sub, encodeFunctionData({ abi: registryAbi, functionName: "getResolver", args: [label] }), reasons) : null;
     const calls: RecordCall[] = [];
     if (!resolver || resolver === ZERO) {
       reasons.push("NO_RESOLVER");
     } else {
+      const rootPermission = await probePermission(input.call, resolver, input.writer, 0n);
       for (const [key, value] of Object.entries(bundle.records)) {
         if (isPlaceholder(value)) {
           reasons.push(key === "payblo.account" ? "MISSING_HEDERA_ACCOUNT" : key === "payblo.registry" ? "MISSING_REGISTRY" : "MISSING_RECORD");
           continue;
         }
+        const permission = rootPermission === "ALLOWED" ? "ALLOWED" :
+          await probePermission(input.call, resolver, input.writer, BigInt(keccak256(toBytes(key))));
+        permissions.push(rootPermission === "UNKNOWN" && permission === "DENIED" ? "UNKNOWN" : permission);
         calls.push({
           ensName,
           key,
@@ -204,7 +228,8 @@ export async function prepareRecordPlan(input: {
     }
     bundles.push({ ensName, resolver: resolver && resolver !== ZERO ? resolver : ZERO, calls });
   }
-  const permission = await probePermission(input.call, bundles[0]?.resolver ?? ZERO, input.writer);
+  const permission = permissions.includes("DENIED") ? "DENIED" :
+    permissions.length > 0 && permissions.every((value) => value === "ALLOWED") ? "ALLOWED" : "UNKNOWN";
   if (permission !== "ALLOWED") reasons.push("PERMISSION_UNCONFIRMED");
   return { ready: reasons.length === 0 && bundles.every((bundle) => bundle.calls.length > 0), reasons: [...new Set(reasons)], permission, bundles };
 }
@@ -223,7 +248,7 @@ export async function prepareRecordPlan(input: {
  */
 export function dnsEncode(name: string): Hex {
   const parts: number[] = [];
-  for (const label of name.split(".")) {
+  for (const label of normalize(name).split(".")) {
     const bytes = Buffer.from(label);
     if (bytes.length === 0 || bytes.length > 63) throw new Error("DNS label is empty or too long");
     parts.push(bytes.length, ...bytes);
@@ -239,26 +264,63 @@ export function dnsEncode(name: string): Hex {
  *   call - Ethereum call.
  *   ensName - DNS name to resolve.
  *   node - ENS namehash passed inside the text calldata. The resolver derives the node from the name.
+ *   resolver - Exact resolver registered for the name.
  *   key - Text key.
- *   reasons - Collects RPC_FAILURE.
+ *   reasons - Collects transport, revert, routing and ABI failures.
  *
  * Returns:
  *   The text value, or an empty string when the record or the call is missing.
  *
  * Errors: None.
  */
-async function resolveText(call: EthCall, ensName: string, node: Bytes32, key: string, reasons: string[]): Promise<string> {
+async function resolveText(call: EthCall, ensName: string, node: Bytes32, resolver: Address, key: string, reasons: string[]): Promise<string> {
+  const inner = encodeFunctionData({ abi: textAbi, functionName: "text", args: [node, key] });
+  const data = encodeFunctionData({ abi: resolveAbi, functionName: "resolve", args: [dnsEncode(ensName), inner] });
+  let raw: Hex;
   try {
-    const inner = encodeFunctionData({ abi: textAbi, functionName: "text", args: [node, key] });
-    const data = encodeFunctionData({ abi: resolveAbi, functionName: "resolve", args: [dnsEncode(ensName), inner] });
-    const raw = await call(UNIVERSAL_RESOLVER, data);
-    const [payload] = decodeAbiParameters([{ type: "bytes" }, { type: "address" }], raw);
+    raw = await call(ENSV2_RESOLVER, data);
+  } catch (error) {
+    reasons.push(ensCallFailure(error));
+    return "";
+  }
+  try {
+    const [payload, routedResolver] = decodeAbiParameters([{ type: "bytes" }, { type: "address" }], raw);
+    if (routedResolver.toLowerCase() !== resolver.toLowerCase()) {
+      reasons.push("RESOLVER_MISMATCH");
+      return "";
+    }
     const [text] = decodeAbiParameters([{ type: "string" }], payload);
     return text;
   } catch {
-    reasons.push("RPC_FAILURE");
+    reasons.push("INVALID_RESOLVER_RESPONSE");
     return "";
   }
+}
+
+/**
+ * Classifies provider errors without relying on RPC message strings or leaking URLs.
+ * Inputs: error - The viem error or JSON-RPC cause.
+ * Returns: An admission reason. Errors: None.
+ */
+function ensCallFailure(error: unknown): string {
+  for (let cause = error; cause && typeof cause === "object"; ) {
+    const value = cause as { code?: unknown; data?: unknown; cause?: unknown; name?: unknown };
+    const raw = value.data && typeof value.data === "object" && "data" in value.data ? value.data.data : value.data;
+    if (typeof raw === "string" && /^0x[0-9a-f]+$/i.test(raw)) {
+      try {
+        if (decodeErrorResult({ abi: resolverErrors, data: raw as Hex }).errorName === "ResolverNotFound") return "NO_RESOLVER";
+      } catch {
+        return "RESOLVER_REVERT";
+      }
+    }
+    if (value.code === 3 || value.name === "ExecutionRevertedError") {
+      // Viem can wrap the raw JSON-RPC data one level deeper.
+      if (!value.cause || value.cause === cause) return "RESOLVER_REVERT";
+    }
+    if (value.cause === cause) break;
+    cause = value.cause;
+  }
+  return "RPC_FAILURE";
 }
 
 /**
@@ -422,18 +484,19 @@ async function viewUint(call: EthCall, to: Address, data: Hex, reasons: string[]
  *
  * Inputs:
  *   call - Ethereum call.
- *   resolver - Resolver found for the first agent. The zero address is unknown.
+ *   resolver - Resolver found for the proposed name.
  *   writer - Account that would send the later transaction.
+ *   resource - Root or exact text key resource.
  *
  * Returns:
  *   ALLOWED, DENIED, or UNKNOWN when the probe reverts.
  *
  * Errors: None.
  */
-async function probePermission(call: EthCall, resolver: Address, writer: Address): Promise<"ALLOWED" | "DENIED" | "UNKNOWN"> {
+async function probePermission(call: EthCall, resolver: Address, writer: Address, resource: bigint): Promise<"ALLOWED" | "DENIED" | "UNKNOWN"> {
   if (resolver === ZERO) return "UNKNOWN";
   try {
-    const data = encodeFunctionData({ abi: rolesAbi, functionName: "hasRoles", args: [BigInt(keccak256(toBytes("payblo.account"))), 1n, writer] });
+    const data = encodeFunctionData({ abi: rolesAbi, functionName: "hasRoles", args: [resource, 1n << 4n, writer] });
     const raw = await call(resolver, data);
     const [allowed] = decodeAbiParameters([{ type: "bool" }], raw);
     return allowed ? "ALLOWED" : "DENIED";

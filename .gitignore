@@ -21,3 +21,26 @@ coverage/
 *.log
 .DS_Store
 .vercel
+
+# Local credentials, databases and generated evidence
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.dump
+*.pgdump
+*.sql.gz
+*.jsonl
+evidence/
+fixture-evidence/
+postgres-data/
+pgdata/
+PGDATA/
+.env*

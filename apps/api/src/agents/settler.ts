@@ -76,7 +76,8 @@ export const BETA: StrategyConfig = {
   minMarginBps: 100n,
   minLiquidityReservePaise: 500_000n,
   maxUtilizationBps: 5_000n,
-  maxRiskBps: 400n,
+  // Equal to the shared 500 bps cold-start prior, so Beta can quote before any settlement history.
+  maxRiskBps: 500n,
   maxPrincipalUsdc: 500_000_000n,
   adaptive: false,
   adaptiveSlopeBps: 0n,
@@ -121,6 +122,8 @@ export type QuoteRequest = {
   fx: FxRate;
   providerCostUsdc: bigint;
   operatingCostUsdc: bigint;
+  /** Prepriced recipient-fixed route with reimbursement in the principal. */
+  fixedPayout?: { amountInrPaise: bigint; principalUsdc: bigint; ttlSeconds: bigint };
   riskBps: bigint;
   now: bigint;
 };
@@ -278,7 +281,8 @@ export function quotedRiskBps(riskBps: bigint, multiplierBps: bigint): bigint {
  *   Fee parts, principal, INR paise, and the quoted failure probability.
  *
  * Errors:
- *   MarketError - If the order is not feasible for this strategy.
+ *   MarketError - If the order is not feasible for this strategy, including BELOW_MARGIN when
+ *     the fee net of provider and operating costs is under minMarginBps of the debit.
  *   ProtocolError - If an amount is negative or overflows uint256.
  */
 export function calculateFee(
@@ -297,17 +301,21 @@ export function calculateFee(
     liquidityBps += (utilization * strategy.adaptiveSlopeBps) / BPS;
   }
   const riskFeeBps = (risk * strategy.riskFeeMultiplierBps) / BPS;
-  const debit = request.requestedDebitUsdc;
-  const baseFeeUsdc = feeFromBps(debit, strategy.baseFeeBps);
-  const liquidityPremiumUsdc = feeFromBps(debit, liquidityBps);
-  const riskPremiumUsdc = feeFromBps(debit, riskFeeBps);
+  const feeBase = request.fixedPayout?.principalUsdc ?? request.requestedDebitUsdc;
+  const baseFeeUsdc = feeFromBps(feeBase, strategy.baseFeeBps);
+  const liquidityPremiumUsdc = feeFromBps(feeBase, liquidityBps);
+  const riskPremiumUsdc = feeFromBps(feeBase, riskFeeBps);
   const feeUsdc = [baseFeeUsdc, liquidityPremiumUsdc, riskPremiumUsdc, request.operatingCostUsdc, request.providerCostUsdc]
     .reduce((sum, part) => addAmounts(sum, part, "feeUsdc"), 0n);
-  if (feeUsdc >= debit || feeUsdc > request.order.intent.maxFeeUsdc) {
+  const debit = request.fixedPayout ? request.fixedPayout.principalUsdc + feeUsdc : request.requestedDebitUsdc;
+  if (feeUsdc >= debit || debit > request.requestedDebitUsdc || feeUsdc > request.order.intent.maxFeeUsdc) {
     throw new MarketError("FEE_EXCEEDED", "Fee does not fit the debit or the customer maximum");
   }
-  if (feeUsdc * BPS / debit < strategy.minMarginBps) {
-    throw new MarketError("BELOW_MARGIN", "Fee is below the minimum margin");
+  // Provider and operating costs are reimbursements, not margin. Only the strategy's own base,
+  // liquidity and risk premiums count toward the floor, compared exactly without division.
+  const compensationUsdc = baseFeeUsdc + liquidityPremiumUsdc + riskPremiumUsdc;
+  if (compensationUsdc * BPS < strategy.minMarginBps * debit) {
+    throw new MarketError("BELOW_MARGIN", "Fee net of provider and operating costs is below the minimum margin");
   }
   const principalUsdc = debit - feeUsdc;
   if (strategy.maxPrincipalUsdc !== null && principalUsdc > strategy.maxPrincipalUsdc) {
@@ -316,7 +324,7 @@ export function calculateFee(
   if (principalUsdc > state.availableBond) {
     throw new MarketError("INSUFFICIENT_COLLATERAL", "Available bond is below the principal");
   }
-  const amountInrPaise = inrForPrincipal(principalUsdc, request.fx);
+  const amountInrPaise = request.fixedPayout?.amountInrPaise ?? inrForPrincipal(principalUsdc, request.fx);
   if (amountInrPaise < request.order.intent.minInrPaise) {
     throw new MarketError("BELOW_MINIMUM", "Recipient amount is below the minimum");
   }
@@ -371,9 +379,8 @@ export function createSettler(strategy: StrategyConfig, initial: AgentRuntimeSta
       } catch (error) {
         return { ok: false, reason: errorCode(error) };
       }
-      const ttl = strategy.quoteTtlSeconds > MAX_QUOTE_TTL_SECONDS
-        ? MAX_QUOTE_TTL_SECONDS
-        : strategy.quoteTtlSeconds;
+      const requestedTtl = request.fixedPayout?.ttlSeconds ?? strategy.quoteTtlSeconds;
+      const ttl = requestedTtl > MAX_QUOTE_TTL_SECONDS ? MAX_QUOTE_TTL_SECONDS : requestedTtl;
       const expiry = request.now + ttl;
       if (expiry > request.order.intent.deadline) {
         return { ok: false, reason: "EXPIRED_ORDER" };
@@ -477,7 +484,9 @@ function firstDecline(strategy: StrategyConfig, state: AgentRuntimeState, reques
     return "DEBIT_EXCEEDED";
   }
   if (request.riskBps < 0n || request.riskBps > strategy.maxRiskBps) return "RISK_TOO_HIGH";
-  if (request.providerCostUsdc < 0n || request.operatingCostUsdc < 0n) return "INVALID_AMOUNT";
+  if (request.providerCostUsdc < 0n || request.operatingCostUsdc < 0n ||
+      (request.fixedPayout && (request.fixedPayout.amountInrPaise <= 0n || request.fixedPayout.principalUsdc <= 0n ||
+        request.fixedPayout.ttlSeconds <= 0n))) return "INVALID_AMOUNT";
   return null;
 }
 

@@ -33,7 +33,13 @@ export type ObservationOrigin = "OBSERVED" | "SYNTHETIC";
 export type ReliabilityObservation = {
   status: ObservationStatus;
   origin: ObservationOrigin;
+  /** Unix seconds the outcome was verified. Omitted rows carry full weight. */
+  observedAt?: bigint;
 };
+
+/** A verified outcome loses half its weight for every full period of this length. */
+export const RELIABILITY_HALF_LIFE_SECONDS = 14n * 86_400n;
+const FULL_WEIGHT = 10_000n;
 
 export type FailureEstimate = {
   failureBps: bigint;
@@ -85,31 +91,56 @@ export function profileForPreference(preference: RiskPreference): RiskProfile {
 }
 
 /**
- * Estimates a failure rate from trusted terminal observations.
+ * Estimates a failure rate from trusted terminal observations, weighting recent ones more.
  *
  * Inputs:
  *   observations - Rows for one settler. SYNTHETIC rows are test inputs.
  *   PENDING and UNKNOWN are not confirmed failures and are not samples.
+ *   now - Unix seconds. When given, a row with observedAt loses half its weight per full
+ *   RELIABILITY_HALF_LIFE_SECONDS of age. Without it every row has full weight.
  *
  * Returns:
- *   failureBps - (observed failures + 1) * 10_000 / (terminal samples + 20).
+ *   failureBps - (weighted failures + 1) * 10_000 / (weighted samples + 20). With full weights this is
+ *   (observed failures + 1) * 10_000 / (terminal samples + 20).
  *   observedSamples - Count of OBSERVED terminal rows. The prior is not included.
  *
  * Errors: None.
  */
-export function estimateFailureBps(observations: readonly ReliabilityObservation[]): FailureEstimate {
+export function estimateFailureBps(observations: readonly ReliabilityObservation[], now?: bigint): FailureEstimate {
   let failures = 0n;
   let samples = 0n;
+  let count = 0n;
   for (const item of observations) {
     if (item.origin !== "OBSERVED") continue;
     if (item.status !== "SUCCESS" && item.status !== "FINAL_FAILURE") continue;
-    samples += 1n;
-    if (item.status === "FINAL_FAILURE") failures += 1n;
+    const weight = recencyWeight(item.observedAt, now);
+    count += 1n;
+    samples += weight;
+    if (item.status === "FINAL_FAILURE") failures += weight;
   }
   return {
-    failureBps: (failures + PRIOR_FAILURES) * 10_000n / (samples + PRIOR_SAMPLES),
-    observedSamples: samples,
+    failureBps: (failures + PRIOR_FAILURES * FULL_WEIGHT) * 10_000n / (samples + PRIOR_SAMPLES * FULL_WEIGHT),
+    observedSamples: count,
   };
+}
+
+/**
+ * Weights one observation by age with integer halving, so the result is deterministic.
+ *
+ * Inputs:
+ *   observedAt - Unix seconds the outcome was verified, if known.
+ *   now - Unix seconds, if recency weighting is wanted.
+ *
+ * Returns:
+ *   10_000 for full weight, halved per full half-life of age, down to zero after fourteen halvings.
+ *   A future observedAt keeps full weight.
+ *
+ * Errors: None.
+ */
+function recencyWeight(observedAt: bigint | undefined, now: bigint | undefined): bigint {
+  if (observedAt === undefined || now === undefined || now <= observedAt) return FULL_WEIGHT;
+  const halvings = (now - observedAt) / RELIABILITY_HALF_LIFE_SECONDS;
+  return halvings >= 14n ? 0n : FULL_WEIGHT >> halvings;
 }
 
 /**
@@ -257,7 +288,7 @@ export function decisionFromRank(
  *
  * Errors: None.
  */
-function compareRanked(left: RankedOffer, right: RankedOffer): number {
+export function compareRanked(left: RankedOffer, right: RankedOffer): number {
   if (left.score.score !== right.score.score) return left.score.score > right.score.score ? -1 : 1;
   if (left.score.feeUsdc !== right.score.feeUsdc) return left.score.feeUsdc < right.score.feeUsdc ? -1 : 1;
   const settler = left.offer.signed.quote.settler.localeCompare(right.offer.signed.quote.settler);

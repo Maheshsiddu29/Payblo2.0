@@ -214,3 +214,78 @@ test("a destination mask and a wallet binding do not reveal the UPI or the token
   assert.equal(bound.includes("customer-token"), false);
   assert.notEqual(bound, bindWallet("other-token"));
 });
+
+/**
+ * Checks that confirmation requires the exact active amount and cancellation supersedes it.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - An incorrect amount confirmed or cancellation retained authority.
+ */
+function confirmationMatchesAndCancels(): void {
+  const session = awaiting("Send 10.5 USDC to Mom.");
+  for (const text of ["confirm 110.5 USDC to Mom", "confirm 10 USDC to Mom", "confirm 10.5 USDC to Mother", "confirm 10.5 USDC to Mom?"]) {
+    const rejected = reduceVoice(session, { type: "CONFIRM", id: "bad", text, now: NOW, walletBinding: WALLET, network: NETWORK });
+    assert.equal(rejected.state, "AWAITING_CONFIRMATION");
+  }
+  const text = "Confirm 10.5 USDC to Mom. Wait, don’t send.";
+  const cancelled = reduceVoice(session, {
+    ...compiled(text),
+    type: "FINAL",
+    id: "cancel",
+    text,
+    now: NOW,
+    walletBinding: WALLET,
+    network: NETWORK,
+  });
+  assert.equal(cancelled.state, "CANCELLED");
+  assert.equal(cancelled.draft, null);
+  assert.equal(cancelled.previewHash, null);
+  assert.equal(cancelled.nonce, null);
+}
+
+test("confirmation matches the exact current draft and cancellation revokes the preview", confirmationMatchesAndCancels);
+
+/**
+ * Exercises cancellation before submission and while a wallet result is outstanding.
+ *
+ * Inputs: none.
+ *
+ * Returns: nothing.
+ *
+ * Errors:
+ *   AssertionError - Authorization survived cancellation or a submitted result was lost.
+ */
+function cancelAtSubmissionBoundary(): void {
+  const idle = reduceVoice(createVoiceSession("tab-1"), { type: "CANCEL", submissionPending: false });
+  assert.equal(idle.state, "CANCELLED");
+  const preview = awaiting();
+  const confirmation = { type: "CONFIRM" as const, id: "c2", text: "confirm 10 USDC to Mom", now: NOW, walletBinding: WALLET, network: NETWORK };
+  const authorized = reduceVoice(preview, confirmation);
+  assert.equal(authorized.state, "AUTHORIZING_WALLET");
+  for (const session of [preview, authorized]) {
+    const cancelled = reduceVoice(session, { type: "CANCEL", submissionPending: false });
+    assert.equal(cancelled.state, "CANCELLED");
+    assert.equal(cancelled.draft, null);
+    assert.equal(cancelled.review, null);
+    assert.equal(cancelled.nonce, null);
+    assert.equal(cancelled.previewHash, null);
+    assert.equal(cancelled.idempotencyKey, null);
+    assert.equal(reduceVoice(cancelled, confirmation).state, "CANCELLED");
+  }
+  const inFlight = reduceVoice(authorized, { type: "CANCEL", submissionPending: true });
+  assert.equal(inFlight.state, "AUTHORIZING_WALLET");
+  assert.equal(inFlight.review, null);
+  assert.equal(inFlight.nonce, null);
+  const completed = reduceVoice(inFlight, { type: "WALLET", ok: true, intentId: "fixture-intent", orderVerified: false, unknown: false });
+  const settled = reduceVoice(completed, { type: "CANCEL", submissionPending: false });
+  assert.equal(settled.state, "COMPLETED");
+  assert.equal(settled.intentId, "fixture-intent");
+  assert.equal(settled.submittedHash, authorized.previewHash);
+  assert.equal(settled.draft, null);
+}
+
+test("cancelling revokes the preview and preserves the result of an in-flight submission", cancelAtSubmissionBoundary);
