@@ -36,6 +36,16 @@ documents conflict with the legacy rules below, they win. In short:
   versions and one lockfile change at a time.
 - Ownership: Claude owns core (`feat/core`); Codex owns frontend
   (`feat/frontend`). See `docs/v2/DEVELOPMENT.md`.
+- Astra produces the visual design; Codex implements approved designs. Do
+  not hold back backend work waiting for visual design.
+- UI follows the tokens in `docs/v2/UX.md`:
+  - indigo, midnight navy and lavender palette; Inter with tabular numbers;
+  - neutral status text, with status colour only in icons and restrained
+    animations;
+  - a mobile-first PWA served over HTTPS.
+- Project management is private. Never commit its URLs or private evidence.
+- Do not add a licence file, or images and fonts of unknown origin, without
+  owner approval.
 
 ## Stack
 

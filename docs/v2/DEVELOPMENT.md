@@ -30,7 +30,7 @@ git worktree add ../Payblo2.0-frontend feat/frontend
   - `packages/shared/src/v2/**`, frozen after PB-02 and changed only through a reviewed change both owners acknowledge;
   - `apps/api/src/migrations/014+`, with a single schema owner;
   - the server section of `.env.example`.
-- **Frontend:** `apps/web/**`, and the `NEXT_PUBLIC_*` section of `.env.example`.
+- **Frontend:** `apps/web/**`, and the `NEXT_PUBLIC_*` section of `.env.example`. Codex implements the visual designs that Astra produces and the owner approves.
 - **Coordinated:** root `package.json` and `pnpm-lock.yaml` (one dependency change at a time), and `docs/v2/Payblo_2_Notion_Checklist.md`.
 
 ## Setup
@@ -55,6 +55,20 @@ pnpm --filter @payblo/shared build
 | `pnpm --filter @payblo/api test:e2e` | `TEST_DATABASE_URL` and `anvil` |
 
 Report skipped suites as skipped. Never report them as passing.
+
+## Project management
+
+- Project management lives in a private workspace, which is the source of truth for task status and decisions. Never put its URLs, internal comments or private evidence in this repository.
+- `docs/v2/Payblo_2_Notion_Checklist.md` is the public mirror of the task list and the acceptance criteria. Record only redacted, public evidence there.
+- When a decision changes, update the affected files in `docs/v2/` in the same change that relies on it.
+
+## Licence and assets
+
+- **No open-source licence has been granted.** Until the owner confirms rights and permission from every contributor, the code is published as source-available with all rights reserved. Do not add a LICENSE file or `license` fields without that confirmation.
+- **Third-party material:**
+  - The Foundry libraries are git submodules under their own licences (MIT and Apache-2.0).
+  - Bundled fonts ship with their SIL OFL licence texts.
+- **New assets:** add only assets you created yourself or whose licence permits publication. Record the source of each new image or font in the change that adds it.
 
 ## Rules
 

@@ -1,9 +1,11 @@
 # Payblo 2.0 architecture
 
 **Status:** Baseline only. Nothing in this document is implemented on Solana yet.
-**Source of decisions:** [Handbook](Payblo_2_Architecture_and_Roadmap.md), revision "Proposed lock v1.0, 12 December 2026".
-The team's Notion workspace could not be read when this file was written, so any later Notion decision is not reflected here.
-Where the two disagree, the latest reviewed decision wins and this file must be updated.
+**Source of decisions:** the [handbook](Payblo_2_Architecture_and_Roadmap.md), revision "Proposed lock v1.0, 12 December 2026", together with the owner decisions of 12 December 2026 recorded in this folder.
+
+- Design decisions are in [UX.md](UX.md); they supersede handbook §4.
+- Project management is kept in a private workspace that this repository does not link to.
+- Where the handbook and a later reviewed decision disagree, the later decision wins and these files are updated.
 
 ## Product
 
@@ -18,6 +20,8 @@ Priorities, in order:
 4. Live CoinGecko market intelligence.
 5. A consumer-grade mobile UI.
 6. A demo that judges can run on their own.
+
+The client is a mobile-first PWA served over HTTPS. Acceptance is shown on a real phone paying a real merchant view. The visual system is defined in [UX.md](UX.md).
 
 ## Repository layout
 
@@ -101,3 +105,4 @@ None of these exist yet:
 - `/v2` routes or tables.
 - Latency instrumentation.
 - A mobile PWA shell.
+- A public merchant status endpoint. The status the API returns is neutral, machine-readable state; the UI renders the wording and the icon.
