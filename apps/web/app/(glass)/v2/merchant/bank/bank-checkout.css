@@ -1,0 +1,49 @@
+.glass-bank-checkout .glass-merchant-card.glass-bank-board {
+  display: grid;
+  gap: 20px;
+}
+
+.glass-bank-checkout .glass-bank-board section,
+.glass-bank-checkout .glass-bank-board .glass-amount-summary {
+  min-width: 0;
+}
+
+.glass-bank-checkout .glass-bank-board .glass-amount-summary {
+  align-content: center;
+  padding-block: 8px;
+}
+
+.glass-bank-checkout .glass-bank-board .glass-keypad {
+  gap: 8px;
+}
+
+.glass-bank-checkout .glass-bank-board .glass-key {
+  min-height: 44px;
+}
+
+.glass-merchant-topline {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.glass-merchant-name {
+  font-weight: 600;
+}
+
+.glass-merchant-workspace[hidden] {
+  display: none;
+}
+
+.glass-merchant-history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.glass-history-details {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  margin-top: 0;
+}

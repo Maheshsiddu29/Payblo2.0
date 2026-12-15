@@ -215,6 +215,37 @@ function signature(credentials: Credentials, prefix: string, salt: string, times
 }
 
 /**
+ * Webhook salt: Rapyd sends Base64 text (letters, digits, '+', '/', up to two '=' of padding), for example
+ * 24 characters for 16 random bytes. Bounded to 64 characters. The salt is part of the signed string, so
+ * accepting its real alphabet does not weaken the HMAC check.
+ */
+const WEBHOOK_SALT = /^(?=.{1,64}$)[A-Za-z0-9+/]+={0,2}$/;
+
+/** Why a webhook was refused. Safe to log: categories only, never values. */
+export type RapydWebhookRejection =
+  | "MISSING_HEADER" | "SALT_FORMAT" | "TIMESTAMP_FORMAT" | "TIMESTAMP_SKEW" | "SIGNATURE_FORMAT" | "SIGNATURE_MISMATCH";
+
+/**
+ * Checks exact webhook bytes against the registered URL and rejects stale or malformed deliveries.
+ * The signed string is url + salt + timestamp + access_key + secret_key + body (no HTTP method), and the
+ * signature is Base64 of the lowercase hex HMAC-SHA256 digest, compared in constant time.
+ * Inputs: config - Keys and registered URL. body - Raw JSON. headers - HTTP headers.
+ *   nowSeconds - Unix seconds. Returns: ok, or the rejection category. Errors: None.
+ */
+export function checkRapydWebhook(
+  config: RapydWebhookConfig, body: string, headers: Record<string, unknown>, nowSeconds = Math.floor(Date.now() / 1000),
+): { ok: true } | { ok: false; reason: RapydWebhookRejection } {
+  const { salt, timestamp, signature: supplied } = headers;
+  if (typeof salt !== "string" || typeof timestamp !== "string" || typeof supplied !== "string") return { ok: false, reason: "MISSING_HEADER" };
+  if (!WEBHOOK_SALT.test(salt)) return { ok: false, reason: "SALT_FORMAT" };
+  if (!/^\d{10}$/.test(timestamp)) return { ok: false, reason: "TIMESTAMP_FORMAT" };
+  if (Math.abs(nowSeconds - Number(timestamp)) > 300) return { ok: false, reason: "TIMESTAMP_SKEW" };
+  if (!/^[A-Za-z0-9+/]{86}==$/.test(supplied)) return { ok: false, reason: "SIGNATURE_FORMAT" };
+  return timingSafeEqual(Buffer.from(supplied), Buffer.from(signature(config, config.url, salt, timestamp, body)))
+    ? { ok: true } : { ok: false, reason: "SIGNATURE_MISMATCH" };
+}
+
+/**
  * Verifies exact webhook bytes against the registered URL and rejects stale or malformed deliveries.
  * Inputs: config - Keys and registered URL. body - Raw JSON. headers - HTTP headers.
  *   nowSeconds - Unix seconds. Returns: Whether the signature is valid. Errors: None.
@@ -222,11 +253,54 @@ function signature(credentials: Credentials, prefix: string, salt: string, times
 export function verifyRapydWebhook(
   config: RapydWebhookConfig, body: string, headers: Record<string, unknown>, nowSeconds = Math.floor(Date.now() / 1000),
 ): boolean {
-  const { salt, timestamp, signature: supplied } = headers;
-  if (typeof salt !== "string" || !/^[A-Za-z0-9]{1,64}$/.test(salt) ||
-      typeof timestamp !== "string" || !/^\d{10}$/.test(timestamp) || Math.abs(nowSeconds - Number(timestamp)) > 300 ||
-      typeof supplied !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(supplied)) return false;
-  return timingSafeEqual(Buffer.from(supplied), Buffer.from(signature(config, config.url, salt, timestamp, body)));
+  return checkRapydWebhook(config, body, headers, nowSeconds).ok;
+}
+
+/** Character classes present in a header value. */
+type CharClasses = { alnum: boolean; plus: boolean; slash: boolean; equals: boolean; dash: boolean; underscore: boolean; other: boolean };
+
+/**
+ * Bounded, sanitized shape of a webhook's authentication headers, for diagnosing refusals. Lengths
+ * (capped), character classes and timestamp skew only: never a salt, signature, key or body.
+ * Inputs: headers - HTTP headers. bodyLength - Raw body length. nowSeconds - Unix seconds.
+ * Returns: The shape. Errors: None.
+ */
+export function rapydWebhookHeaderShape(headers: Record<string, unknown>, bodyLength: number, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const classes = (v: string): CharClasses => ({
+    alnum: /[A-Za-z0-9]/.test(v), plus: v.includes("+"), slash: v.includes("/"), equals: v.includes("="),
+    dash: v.includes("-"), underscore: v.includes("_"), other: /[^A-Za-z0-9+/=_-]/.test(v),
+  });
+  const field = (name: string) => {
+    const v = headers[name];
+    return typeof v === "string" ? { present: true, length: Math.min(v.length, 999), classes: classes(v) } : { present: false };
+  };
+  const ts = headers.timestamp;
+  const tsDigits = typeof ts === "string" && /^\d{1,16}$/.test(ts);
+  const skew = tsDigits && ts.length === 10 ? Math.max(-99_999, Math.min(99_999, nowSeconds - Number(ts))) : null;
+  const contentType = typeof headers["content-type"] === "string"
+    ? headers["content-type"].split(";")[0]!.trim().toLowerCase().replace(/[^a-z0-9/+.-]/g, "").slice(0, 40) : null;
+  return {
+    salt: field("salt"), signature: field("signature"),
+    timestamp: { present: typeof ts === "string", digitsOnly: tsDigits, length: typeof ts === "string" ? Math.min(ts.length, 999) : 0, skewSeconds: skew },
+    accessKeyHeaderPresent: typeof headers.access_key === "string",
+    contentType, bodyLength: Math.min(bodyLength, 1_000_000),
+  };
+}
+
+/**
+ * Why an authenticated webhook was not recognized as a payout event. Categories and the event type name only.
+ * Inputs: value - Authenticated webhook JSON. Returns: The facts. Errors: None.
+ */
+export function rapydWebhookRecognition(value: unknown) {
+  const event = object(value);
+  const type = typeof event.type === "string" && /^[A-Z_]{1,40}$/.test(event.type) ? event.type : null;
+  return {
+    idField: typeof event.id === "string" ? (WEBHOOK_ID.test(event.id) ? "VALID" : "BAD_FORMAT") : "ABSENT",
+    tokenField: typeof event.token === "string" ? (WEBHOOK_ID.test(event.token) ? "VALID" : "BAD_FORMAT") : "ABSENT",
+    type, typeRecognized: type !== null && /^PAYOUT_(?:CREATED|CREATION_FAILED|COMPLETED|CANCELED|EXPIRED|FAILED|RETURNED|UPDATED)$/.test(type),
+    referenceFormat: typeof object(event.data).merchant_reference_id === "string"
+      ? (TRANSFER_ID.test(object(event.data).merchant_reference_id as string) ? "PAYBLO" : "OTHER") : "ABSENT",
+  };
 }
 
 /**
@@ -255,7 +329,7 @@ function object(value: unknown): Data {
  * Inputs: credentials - Sandbox keys. transport - HTTPS fetch, injectable in tests.
  * Returns: A sandbox request function. Errors: The function throws sanitized RapydError on failure.
  */
-function requestWith(credentials: Credentials, transport: typeof fetch) {
+export function requestWith(credentials: Credentials, transport: typeof fetch) {
   /**
    * Sends one request with a bounded deadline and no redirect or retry.
    * Inputs: method, path - Internal route and exact query. payload - Optional compact JSON.
@@ -265,7 +339,9 @@ function requestWith(credentials: Credentials, transport: typeof fetch) {
   return async (
     method: "GET" | "POST", path: string, payload?: Data, transferId?: string, capture?: (digest: Bytes32) => void,
   ): Promise<unknown> => {
-    const body = payload === undefined ? "" : JSON.stringify(payload);
+    // Rapyd Request Signatures: an empty body is signed AND sent as "" (never "{}"); a payload with no fields is no body.
+    // The signed string and the transmitted bytes are the same value.
+    const body = payload === undefined || Object.keys(payload).length === 0 ? "" : JSON.stringify(payload);
     const salt = randomBytes(8).toString("hex");
     const timestamp = String(Math.floor(Date.now() / 1000));
     const headers = {
@@ -278,7 +354,7 @@ function requestWith(credentials: Credentials, transport: typeof fetch) {
     let digest: Bytes32;
     try {
       response = await transport(ORIGIN + path, {
-        method, headers, ...(payload === undefined ? {} : { body }),
+        method, headers, ...(body === "" ? {} : { body }),
         redirect: "error", signal: AbortSignal.timeout(MAX_TIMEOUT_MS),
       });
       if (response.status === 401 || response.status === 403) {
@@ -295,10 +371,14 @@ function requestWith(credentials: Credentials, transport: typeof fetch) {
     if (!response.ok || object(envelope.status).status !== "SUCCESS" || !Object.hasOwn(envelope, "data")) {
       const status = object(envelope.status);
       const rejected = (response.status === 400 || response.status === 422) && status.status === "ERROR";
-      const notFound = method === "GET" && response.status === 400 && rejected && status.error_code === "ERROR_GET_PAYOUT";
+      // A read of an unknown object: payouts answer ERROR_GET_PAYOUT, beneficiaries ERROR_GET_BENEFICIARY (Sandbox, 2026-12-14).
+      const notFound = method === "GET" && response.status === 400 && rejected &&
+        (status.error_code === "ERROR_GET_PAYOUT" || status.error_code === "ERROR_GET_BENEFICIARY") ? String(status.error_code) : undefined;
+      // A definite refusal carries the provider's code (an identifier such as ERROR_CREATE_BENEFICIARY, never its message).
+      const refusal = rejected && typeof status.error_code === "string" && /^[A-Z0-9_]{1,64}$/.test(status.error_code) ? status.error_code : undefined;
       throw new RapydError(rejected ? "rejected" : method === "POST" ? "uncertain" : "unavailable",
         rejected ? "Rapyd rejected the sandbox request" : "Rapyd response did not establish an outcome",
-        notFound ? "ERROR_GET_PAYOUT" : undefined, digest);
+        notFound ?? refusal, digest);
     }
     return envelope.data;
   };
@@ -346,7 +426,7 @@ async function readMethods(config: Credentials & Corridor, transport: typeof fet
  * Converts a two-decimal currency amount into exact minor units.
  * Inputs: value - JSON decimal string or number. Returns: Minor units or null. Errors: None.
  */
-function minorUnits(value: unknown): bigint | null {
+export function minorUnits(value: unknown): bigint | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   if (typeof value === "number" && !Number.isSafeInteger(Math.round(value * 100))) return null;
   const match = /^(\d{1,20})(?:\.(\d{1,2}))?$/.exec(String(value));
@@ -928,7 +1008,7 @@ export function createRapydClient(
     const sendBy = BigInt(Math.floor(Date.now() / 1000) + MAX_TIMEOUT_MS / 1000);
     if (started.rowCount !== 1 || sendBy >= deadline) return;
     const confirmationId = "pbc_" + createHash("sha256").update(transfer.transferId).digest("hex").slice(0, 36);
-    const acknowledgement = object(await call("POST", "/v1/payouts/confirm/" + id, {}, confirmationId));
+    const acknowledgement = object(await call("POST", "/v1/payouts/confirm/" + id, undefined, confirmationId));
     if (verifyEvidence(acknowledgement, buildRapydPayoutBody(config, transfer)) !== id ||
         !["Created", "Pending", "Hold", "Completed"].includes(String(acknowledgement.status)) ||
         !sameTerms(settledTerms(acknowledgement, baseline, expectedPaise), terms)) {

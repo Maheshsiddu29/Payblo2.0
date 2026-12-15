@@ -1,11 +1,17 @@
-import { PaymentAssistant } from "../components/payment-assistant";
+import { redirect } from "next/navigation";
 
 /**
- * Opens the requested workspace section.
- * Inputs: searchParams - Optional section in the URL.
- * Returns: The integrated payment workspace. Errors: None.
+ * Directs visitors from the legacy root to Payblo's Solana-first Glass app.
+ *
+ * Inputs:
+ *   None.
+ *
+ * Returns:
+ *   Never returns; redirects to `/v2`.
+ *
+ * Errors:
+ *   Next.js redirect signal used to complete navigation.
  */
-export default async function HomePage({ searchParams }: { searchParams: Promise<{ view?: string | string[] }> }) {
-  const { view } = await searchParams;
-  return <PaymentAssistant initialView={typeof view === "string" ? view : "payments"} />;
+export default function HomePage(): never {
+  redirect("/v2");
 }

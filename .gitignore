@@ -44,3 +44,29 @@ postgres-data/
 pgdata/
 PGDATA/
 .env*
+
+# Private Payblo design references
+/Payblo Design Kit/
+/Payblo-Handoff.pdf
+/Payment-map.pdf
+
+# Local secret material, editor backups and publication exports
+secrets/
+credentials/
+*.keypair.json
+*fee-payer*.json
+*keypair*.json
+id.json
+*.seed
+*.mnemonic
+*.bak
+*.backup
+*.orig
+*.swp
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+test-results/
+playwright-report/
+!.env.example

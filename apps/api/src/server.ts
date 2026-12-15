@@ -7,7 +7,7 @@ import { type ApiDeps, buildApp } from "./app.ts";
 import { type ChainConfig, loadChainConfig, loadConfig, loadPayoutConfig, loadPersistenceConfig, payoutExecutionHeld } from "./config.ts";
 import { loadJevConfig } from "./intelligence/jev.ts";
 import { hederaTopicTransport, loadHcsConfig, operatorFromEnv } from "./integrations/hcs.ts";
-import { createPool, runMigrations } from "./db.ts";
+import { createPool, parseMigrationApprovals, runMigrations } from "./db.ts";
 import { createVerifiedClient } from "./dex/client.ts";
 import { assertSettlementToken } from "./chain/vault.ts";
 import {
@@ -164,6 +164,7 @@ function openPayout(
  *   Error - If DATABASE_URL is set but another required setting is missing or
  *   invalid.
  *   DatabaseError - If the database is unreachable or a migration failed.
+ *   MigrationNotApprovedError - If a pending gated migration is not approved.
  */
 async function openPersistence(): Promise<ApiDeps | null> {
   if ((process.env.DATABASE_URL ?? "").trim().length === 0) {
@@ -171,9 +172,12 @@ async function openPersistence(): Promise<ApiDeps | null> {
   }
 
   const config = loadPersistenceConfig();
+  // A deployed process applies a gated migration only after it is approved
+  // by exact file name. Scratch databases in tests use local-scratch instead.
+  const approved = parseMigrationApprovals(process.env.DATABASE_MIGRATIONS_APPROVED);
   const pool = createPool(config.databaseUrl);
   try {
-    await runMigrations(pool);
+    await runMigrations(pool, { mode: "gated", approved });
   } catch (error) {
     await pool.end();
     throw error;
@@ -184,7 +188,7 @@ async function openPersistence(): Promise<ApiDeps | null> {
 /**
  * Binds the API, starts the worker and leaves the process running.
  *
- * The API and the worker share one process and one pool, because EX06 deploys
+ * The API and the worker share one process and one pool, because the deployment runs
  * a single always-on service. SIGTERM stops the worker before the server, so
  * a claimed job is not abandoned mid-flight when the platform recycles the
  * container.

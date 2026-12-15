@@ -58,7 +58,7 @@ describe("customer contacts and payment requests (PostgreSQL)", { skip: !DATABAS
     await bootstrap.query(`CREATE SCHEMA ${schema}`);
     await bootstrap.end();
     pool = createPool(DATABASE_URL, 10, schema);
-    await runMigrations(pool);
+    await runMigrations(pool, { mode: "local-scratch" });
     const config = loadPersistenceConfig(configEnv);
     app = buildApp({ deps: { pool, config, market: {
       settlementToken: ASSET, readAgents: async () => [],

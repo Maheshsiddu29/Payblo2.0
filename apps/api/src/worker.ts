@@ -40,7 +40,7 @@ export type JobHandler = (job: Job, context: HandlerContext) => Promise<void>;
 export type WorkerDeps = {
   pool: Pool;
   config: PersistenceConfig;
-  /** Handler per job kind. EX02 and EX04 register the kinds they own. */
+  /** Handler per job kind. The worker claims only these kinds. */
   handlers: Readonly<Record<string, JobHandler>>;
   /** Identifies this worker on the rows it claims. Defaults to a random id. */
   workerId?: string;
@@ -97,7 +97,7 @@ export async function recoverOnStart(
  */
 export async function runOnce(deps: WorkerDeps): Promise<WorkerTick> {
   const workerId = deps.workerId ?? randomUUID();
-  const claimed = await claimJob(deps.pool, workerId, deps.config.jobLeaseSeconds);
+  const claimed = await claimJob(deps.pool, workerId, deps.config.jobLeaseSeconds, Object.keys(deps.handlers));
   if (claimed === null) {
     return { outcome: "idle" };
   }

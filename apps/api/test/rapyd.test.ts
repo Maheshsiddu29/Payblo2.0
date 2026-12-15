@@ -17,6 +17,7 @@ import { payoutReference } from "../src/handlers.ts";
 import {
   buildRapydPayoutBody, createRapydClient, discoverRapydMethods, loadRapydConfig, planRapydAutomaticFx,
   rapydFrozenTermsHash, rapydRequestDigest, rapydWebhookEvent, submitRapydAutomaticFx, verifyRapydWebhook,
+  checkRapydWebhook, rapydWebhookHeaderShape, rapydWebhookRecognition,
 } from "../src/providers/rapyd.ts";
 import { CURRENCY_DECIMALS, payoutCapabilities } from "../src/providers/payout.ts";
 
@@ -156,7 +157,9 @@ function fixture(database?: Pool, afterCreationFence?: () => void) {
         : dbRow.fx_phase;
       assert.equal(phase, "CONFIRMING");
       assert.match(h.get("idempotency") ?? "", /^pbc_[0-9a-f]{36}$/);
-      assert.deepEqual(JSON.parse(body), {});
+      // Rapyd Request Signatures: the confirmation has no body; "" is signed and nothing is sent (never "{}").
+      assert.equal(body, "");
+      assert.equal(init?.body, undefined);
       state.confirms++;
       state.status = "Created";
       if (state.confirmTimeout) throw new Error("confirmation response lost");
@@ -384,6 +387,56 @@ test("Rapyd configuration alone cannot approve funds for a payout", async () => 
   assert.equal(state.posts, 0);
 });
 
+test("Rapyd webhook verification accepts Rapyd's Base64 salts (punctuation and padding) and nothing weaker", () => {
+  const config = { url: CONFIG.webhookUrl!, accessKey: CONFIG.accessKey, secretKey: CONFIG.secretKey };
+  const timestamp = "1786200000";
+  const body = JSON.stringify({ id: "wh_" + "b".repeat(32), type: "PAYOUT_CREATED", data: { merchant_reference_id: TRANSFER.transferId } });
+  const sign = (salt: string, url = config.url, ts = timestamp, text = body) => Buffer.from(
+    createHmac("sha256", config.secretKey).update(url + salt + ts + config.accessKey + config.secretKey + text).digest("hex")).toString("base64");
+  // Rapyd webhook salts look like Base64 of random bytes: 24 characters, '+', '/' and '=' padding.
+  for (const salt of ["Ab+3/x9QzR2mK7pL0wE5tA==", "MNhhCEfDN4WSiEpGq5wJPg==", "q/Lr+0Z8yT1vW3cXn6bH9w==", "dGVzdA="]) {
+    assert.ok(verifyRapydWebhook(config, body, { salt, timestamp, signature: sign(salt) }, +timestamp), salt);
+  }
+  const salt = "Ab+3/x9QzR2mK7pL0wE5tA==";
+  const signed = { salt, timestamp, signature: sign(salt) };
+  // Nothing about signature, URL, body, timestamp or replay handling is weakened.
+  assert.equal(verifyRapydWebhook(config, body + " ", signed, +timestamp), false, "exact body");
+  assert.equal(verifyRapydWebhook({ ...config, url: config.url + "/" }, body, signed, +timestamp), false, "exact configured URL");
+  assert.equal(verifyRapydWebhook(config, body, signed, +timestamp + 301), false, "fresh timestamp");
+  assert.equal(verifyRapydWebhook(config, body, { ...signed, salt: salt.replace("A", "B") }, +timestamp), false, "salt is signed");
+  for (const bad of ["", "a".repeat(65), "has space", "semi;colon", "équipe", "a=b", "===", "ab==="]) {
+    assert.equal(verifyRapydWebhook(config, body, { salt: bad, timestamp, signature: sign(bad) }, +timestamp), false, `malformed salt ${JSON.stringify(bad)}`);
+  }
+});
+
+test("Rapyd webhook refusals carry a category, and the diagnostic shape never carries a value", () => {
+  const config = { url: CONFIG.webhookUrl!, accessKey: CONFIG.accessKey, secretKey: CONFIG.secretKey };
+  const timestamp = "1786200000";
+  const body = JSON.stringify({ id: "wh_" + "c".repeat(32), type: "PAYOUT_UPDATED", data: { merchant_reference_id: TRANSFER.transferId } });
+  const salt = "q/Lr+0Z8yT1vW3cXn6bH9w==";
+  const sig = Buffer.from(createHmac("sha256", config.secretKey).update(config.url + salt + timestamp + config.accessKey + config.secretKey + body).digest("hex")).toString("base64");
+  const reason = (h: Record<string, unknown>, now = +timestamp) => { const r = checkRapydWebhook(config, body, h, now); return r.ok ? "OK" : r.reason; };
+  assert.equal(reason({ salt, timestamp, signature: sig }), "OK");
+  assert.equal(reason({ timestamp, signature: sig }), "MISSING_HEADER");
+  assert.equal(reason({ salt: "bad salt", timestamp, signature: sig }), "SALT_FORMAT");
+  assert.equal(reason({ salt, timestamp: timestamp + "000", signature: sig }), "TIMESTAMP_FORMAT");
+  assert.equal(reason({ salt, timestamp, signature: sig }, +timestamp + 301), "TIMESTAMP_SKEW");
+  assert.equal(reason({ salt, timestamp, signature: sig.replace(/=+$/u, "") }), "SIGNATURE_FORMAT");
+  assert.equal(reason({ salt, timestamp, signature: "A" + sig.slice(1) }), "SIGNATURE_MISMATCH");
+  // The shape: lengths, character classes and skew only.
+  for (let i = 0; i < 50; i += 1) {
+    const s = randomBytes(18).toString("base64"), g = randomBytes(64).toString("base64");
+    const shape = JSON.stringify(rapydWebhookHeaderShape({ salt: s, timestamp, signature: g, access_key: CONFIG.accessKey, "content-type": "application/json; charset=utf-8" }, body.length, +timestamp + 7));
+    for (const secret of [s, g, CONFIG.accessKey, CONFIG.secretKey, body]) assert.ok(!shape.includes(secret), "no header value, key or body in the shape");
+  }
+  const shape = rapydWebhookHeaderShape({ salt, timestamp, signature: sig, "content-type": "Application/JSON; charset=utf-8" }, body.length, +timestamp + 7);
+  assert.deepEqual([shape.salt, shape.timestamp.skewSeconds, shape.contentType, shape.accessKeyHeaderPresent],
+    [{ present: true, length: 24, classes: { alnum: true, plus: true, slash: true, equals: true, dash: false, underscore: false, other: false } }, 7, "application/json", false]);
+  // Recognition facts for an authenticated but unrecognized event: categories and the type name only.
+  assert.deepEqual(rapydWebhookRecognition({ token: "wh_" + "d".repeat(32), type: "PAYOUT_CREATED", data: { merchant_reference_id: TRANSFER.transferId, beneficiary: { account_number: "000123456789" } } }),
+    { idField: "ABSENT", tokenField: "VALID", type: "PAYOUT_CREATED", typeRecognized: true, referenceFormat: "PAYBLO" });
+});
+
 test("Rapyd webhook verification covers the registered URL and exact fresh JSON", () => {
   const config = { url: CONFIG.webhookUrl!, accessKey: CONFIG.accessKey, secretKey: CONFIG.secretKey };
   const timestamp = "1786200000";
@@ -509,8 +562,8 @@ async function onDatabase(
   const database = createPool(TEST_DATABASE_URL, 6, schema);
   try {
     await admin.query(`CREATE SCHEMA ${schema}`);
-    const applied = await runMigrations(database);
-    assert.equal(applied.at(-1), "013_payment_adapter.sql");
+    const applied = await runMigrations(database, { mode: "local-scratch" });
+    assert.ok(applied.includes("013_payment_adapter.sql"), "the payment adapter migration must be applied");
     const fx = fixture(database);
     const { live } = await fx.bundle();
     await database.query(

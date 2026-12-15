@@ -29,6 +29,9 @@ import {
   recoverExpiredLeases,
   resolveReconciliation,
 } from "../src/jobs.ts";
+
+/** Every job kind the legacy worker handles. Claims are filtered to these. */
+const LEGACY_TEST_KINDS = Object.values(JobKind);
 import {
   DuplicateAttemptError,
   OrderIdentityMismatchError,
@@ -462,7 +465,7 @@ describe("persistence", { skip }, () => {
     await bootstrap.end();
 
     pool = createPool(TEST_DATABASE_URL, 10, schema);
-    const applied = await runMigrations(pool);
+    const applied = await runMigrations(pool, { mode: "local-scratch" });
     assert.deepEqual(applied, [
       "001_init.sql",
       "002_chain_cursor.sql",
@@ -477,6 +480,20 @@ describe("persistence", { skip }, () => {
       "011_rapyd_fx_confirmation.sql",
       "012_rapyd_economics_review.sql",
       "013_payment_adapter.sql",
+      "014_v2_payments.sql",
+      "015_v2_usd_settlement.sql",
+      "016_v2_lending.sql",
+      "017_v2_payment_codes.sql",
+      "018_v2_latency_instrumentation.sql",
+      "019_v2_operation_integrity.sql",
+      "020_v2_remittance_recipients.sql",
+      "021_v2_remittance_settlement.sql",
+      "022_v2_payout_authorizations.sql",
+      "023_v2_beneficiary_registrations.sql",
+      "024_v2_price_protection.sql",
+      "025_v2_merchant_wallet_access.sql",
+      "026_v2_inr_remittance.sql",
+      "027_v2_customer_refunds.sql",
     ]);
     config = testConfig();
   });
@@ -1270,7 +1287,7 @@ describe("persistence", { skip }, () => {
   });
 
   it("applies migrations once and reports nothing outstanding on a second run", async () => {
-    assert.deepEqual(await runMigrations(pool), []);
+    assert.deepEqual(await runMigrations(pool, { mode: "local-scratch" }), []);
   });
 
   it("rejects a fraction or an out-of-range amount instead of rounding it", async () => {
@@ -1832,9 +1849,9 @@ describe("persistence", { skip }, () => {
     await enqueueJob(pool, { kind: "OBSERVE_ORDER", dedupeKey });
 
     const claims = await Promise.all([
-      claimJob(pool, "worker-a", 30),
-      claimJob(pool, "worker-b", 30),
-      claimJob(pool, "worker-c", 30),
+      claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS),
+      claimJob(pool, "worker-b", 30, LEGACY_TEST_KINDS),
+      claimJob(pool, "worker-c", 30, LEGACY_TEST_KINDS),
     ]);
 
     const claimed = claims.filter((job) => job !== null && job.dedupeKey === dedupeKey);
@@ -1845,7 +1862,7 @@ describe("persistence", { skip }, () => {
     const dedupeKey = `unstarted:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "OBSERVE_ORDER", dedupeKey });
 
-    const claimed = await claimJob(pool, "worker-that-died", 30);
+    const claimed = await claimJob(pool, "worker-that-died", 30, LEGACY_TEST_KINDS);
     assert.equal(claimed?.jobId, jobId);
     await expireLease(jobId);
 
@@ -1857,7 +1874,7 @@ describe("persistence", { skip }, () => {
     assert.equal(job?.effectStarted, false);
 
     // It is runnable again, because nothing external had happened.
-    const reclaimed = await claimJob(pool, "worker-b", 30);
+    const reclaimed = await claimJob(pool, "worker-b", 30, LEGACY_TEST_KINDS);
     assert.equal(reclaimed?.jobId, jobId);
   });
 
@@ -1865,7 +1882,7 @@ describe("persistence", { skip }, () => {
     const dedupeKey = `started:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "START_PAYOUT", dedupeKey });
 
-    const died = await claimJob(pool, "worker-that-died", 30);
+    const died = await claimJob(pool, "worker-that-died", 30, LEGACY_TEST_KINDS);
     assert.equal(await markEffectStarted(pool, jobId, tokenOf(died)), true);
     await expireLease(jobId);
 
@@ -1880,7 +1897,7 @@ describe("persistence", { skip }, () => {
     // runnable, so nothing resends the payout.
     const claims: (string | null)[] = [];
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const claimed = await claimJob(pool, "worker-b", 30);
+      const claimed = await claimJob(pool, "worker-b", 30, LEGACY_TEST_KINDS);
       claims.push(claimed?.jobId ?? null);
     }
     assert.equal(claims.includes(jobId), false, "a quarantined job must not be claimable");
@@ -1889,7 +1906,7 @@ describe("persistence", { skip }, () => {
   it("closes a quarantined job only through reconciliation", async () => {
     const dedupeKey = `reconcile:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "START_PAYOUT", dedupeKey });
-    await claimJob(pool, "worker-a", 30);
+    await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
     const held = await readJob(pool, jobId);
     await markEffectStarted(pool, jobId, tokenOf(held));
     await expireLease(jobId);
@@ -1916,7 +1933,7 @@ describe("persistence", { skip }, () => {
       maxAttempts: 3,
     });
 
-    await claimJob(pool, "worker-a", 30);
+    await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
     assert.equal(await failJob(pool, jobId, tokenOf(await readJob(pool, jobId)), "read timed out"), JobState.PENDING);
 
     const job = await readJob(pool, jobId);
@@ -1932,7 +1949,7 @@ describe("persistence", { skip }, () => {
       maxAttempts: 1,
     });
 
-    await claimJob(pool, "worker-a", 30);
+    await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
     assert.equal(await failJob(pool, jobId, tokenOf(await readJob(pool, jobId)), "still failing"), JobState.FAILED);
     assert.equal((await readJob(pool, jobId))?.state, JobState.FAILED);
   });
@@ -1945,7 +1962,7 @@ describe("persistence", { skip }, () => {
       maxAttempts: 5,
     });
 
-    const claimed = await claimJob(pool, "worker-a", 30);
+    const claimed = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
     await markEffectStarted(pool, jobId, tokenOf(claimed));
     assert.equal(
       await failJob(pool, jobId, tokenOf(claimed), "provider connection dropped"),
@@ -1970,15 +1987,16 @@ describe("persistence", { skip }, () => {
     assert.equal((await readJob(pool, jobId))?.state, JobState.DONE);
   });
 
-  it("fails a job whose kind has no handler instead of treating it as done", async () => {
+  it("never claims a job whose kind has no handler, and never treats it as done", async () => {
     const dedupeKey = `unhandled:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "NOT_REGISTERED", dedupeKey });
 
     const tick = await runOnce({ pool, config, handlers: {}, workerId: "worker-a" });
-    assert.equal(tick.outcome, "failed");
+    assert.equal(tick.outcome, "idle");
     const job = await readJob(pool, jobId);
-    assert.notEqual(job?.state, JobState.DONE);
-    assert.match(job?.lastError ?? "", /No handler is registered/);
+    assert.equal(job?.state, JobState.PENDING);
+    assert.equal(job?.attemptsMade, 0);
+    assert.equal(job?.lastError, null);
   });
 
   it("reports ready once the schema is current", async () => {

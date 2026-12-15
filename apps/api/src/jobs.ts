@@ -7,7 +7,7 @@ import { isUniqueViolation } from "./intents.ts";
  *
  * OBSERVE_ORDER only reads chain state, so it is always safe to retry.
  * START_PAYOUT, RECONCILE_ATTEMPT and PUBLISH_RECEIPT reach an external
- * system; the handlers for those are supplied by EX02 and EX04.
+ * system; their handlers are registered by the payout and receipt modules.
  */
 export const JobKind = {
   OBSERVE_ORDER: "OBSERVE_ORDER",
@@ -202,13 +202,19 @@ export async function enqueueJob(
  * one worker is safe. The claim counts against the job's attempt budget, so a
  * handler that crashes the process cannot be retried forever.
  *
+ * Only jobs whose kind the caller supports are considered, inside the same
+ * atomic statement. A worker that does not know a kind therefore never
+ * claims it: the job stays PENDING, with no attempt used, until a worker that
+ * supports it runs. This lets workers of different versions share one table.
+ *
  * Inputs:
  *   pool - Open connection pool.
  *   leaseOwner - Identifier of this worker, recorded on the row.
  *   leaseSeconds - How long this worker may hold the job.
+ *   kinds - Job kinds this worker has handlers for. Empty claims nothing.
  *
  * Returns:
- *   The claimed job, or null when nothing is runnable.
+ *   The claimed job, or null when no supported job is runnable.
  *
  * Errors: None specific. A driver failure propagates unchanged.
  */
@@ -216,7 +222,11 @@ export async function claimJob(
   pool: Pool,
   leaseOwner: string,
   leaseSeconds: number,
+  kinds: readonly string[],
 ): Promise<Job | null> {
+  if (kinds.length === 0) {
+    return null;
+  }
   const result = await pool.query(
     `UPDATE jobs
         SET state = 'CLAIMED',
@@ -230,12 +240,13 @@ export async function claimJob(
           FROM jobs
          WHERE state = 'PENDING'
            AND run_after <= now()
+           AND kind = ANY($3::text[])
          ORDER BY run_after, job_id
          FOR UPDATE SKIP LOCKED
          LIMIT 1
       )
       RETURNING ${JOB_COLUMNS}`,
-    [leaseOwner, leaseSeconds],
+    [leaseOwner, leaseSeconds, [...kinds]],
   );
   const row = result.rows[0];
   return row === undefined ? null : rowToJob(row);

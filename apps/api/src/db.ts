@@ -159,24 +159,149 @@ async function listMigrationFiles(): Promise<string[]> {
 }
 
 /**
- * Applies every migration that has not been recorded yet.
+ * Migrations numbered from here on are gated: a deployed process applies one
+ * only when its exact file name is listed in DATABASE_MIGRATIONS_APPROVED.
+ * Earlier files are the established baseline and apply as before.
+ */
+export const FIRST_GATED_MIGRATION = 14;
+
+/**
+ * Bounds on every statement the migration runner sends.
+ *
+ * lockTimeoutMs - Longest wait for any lock (5 s). Every hosted migration
+ * applied in under 0.1 s on a copy of hosted data, and the release procedure
+ * pauses the service first, so a longer wait means another session holds a
+ * conflicting lock and the file must not queue behind it.
+ * statementTimeoutMs - Longest single statement, including the wait for
+ * another starting process's migration advisory lock (120 s).
+ */
+export interface MigrationLimits {
+  readonly lockTimeoutMs: number;
+  readonly statementTimeoutMs: number;
+}
+
+/** Default migration limits. See MigrationLimits. */
+export const MIGRATION_LIMITS: MigrationLimits = Object.freeze({ lockTimeoutMs: 5_000, statementTimeoutMs: 120_000 });
+
+/**
+ * How runMigrations decides what it may apply.
+ *
+ * local-scratch applies everything. Use it only for a disposable test or
+ * development database. gated applies a gated migration only when it is in
+ * the approved set, and is what every deployed process uses.
+ */
+export type MigrationRollout =
+  | { mode: "local-scratch" }
+  | { mode: "gated"; approved: ReadonlySet<string> };
+
+/**
+ * Raised when a deployed process finds a gated migration nobody approved.
+ *
+ * Inputs:
+ *   pending - File names that are pending and not approved.
+ *
+ * Returns:
+ *   A DatabaseError naming the files.
+ *
+ * Errors: None.
+ */
+export class MigrationNotApprovedError extends DatabaseError {
+  readonly pending: readonly string[];
+
+  constructor(pending: readonly string[]) {
+    super(
+      `Migrations need explicit approval before this environment applies them: ${pending.join(", ")}. ` +
+        "Add the exact file names to DATABASE_MIGRATIONS_APPROVED after review.",
+    );
+    this.name = "MigrationNotApprovedError";
+    this.pending = pending;
+  }
+}
+
+/**
+ * Parses the DATABASE_MIGRATIONS_APPROVED setting.
+ *
+ * Inputs:
+ *   value - Comma-separated migration file names, or undefined when unset.
+ *
+ * Returns:
+ *   The approved names. Empty when unset or blank.
+ *
+ * Errors:
+ *   Error - If an entry is not a migration file name such as 014_v2_payments.sql.
+ */
+export function parseMigrationApprovals(value: string | undefined): ReadonlySet<string> {
+  const names = (value ?? "").split(",").map((name) => name.trim()).filter((name) => name.length > 0);
+  for (const name of names) {
+    if (!/^[0-9]{3}_[a-z0-9_]+\.sql$/.test(name)) {
+      throw new Error("DATABASE_MIGRATIONS_APPROVED must list migration file names such as 014_v2_payments.sql");
+    }
+  }
+  return new Set(names);
+}
+
+/**
+ * Reports whether a migration file is at or after the gate.
+ *
+ * Inputs:
+ *   name - Migration file name with a three-digit prefix.
+ *
+ * Returns:
+ *   True when the file needs approval in gated mode.
+ *
+ * Errors: None.
+ */
+function isGated(name: string): boolean {
+  return Number.parseInt(name.slice(0, 3), 10) >= FIRST_GATED_MIGRATION;
+}
+
+/**
+ * Applies every migration that has not been recorded yet and that the
+ * rollout mode allows.
  *
  * Each file runs inside its own transaction together with the row that
  * records it, so a failure leaves neither a half-applied schema nor a
  * recorded migration. A session advisory lock serializes concurrent starts.
+ * In gated mode every pending file is checked before any is applied, so an
+ * unapproved file stops the whole run and leaves the schema unchanged.
+ *
+ * Every statement the runner sends is bounded: statement_timeout stops a
+ * file, or the wait for another starting process's migration advisory lock,
+ * from running unbounded; and once the advisory lock is held, lock_timeout
+ * stops a file from queueing behind a live transaction (and from making every
+ * later request queue behind its own ACCESS EXCLUSIVE request). A file that hits either limit rolls
+ * back whole, nothing of it is recorded, and the process fails to start, so
+ * the next start retries it. The settings are session-level on the one
+ * migration connection and are reset before it returns to the pool.
  *
  * Inputs:
  *   pool - Open connection pool.
+ *   rollout - local-scratch for a disposable database; gated with the
+ *   approved file names for every deployed environment.
+ *   limits - Optional lock and statement limits in milliseconds. Defaults to
+ *   MIGRATION_LIMITS. Each must be a positive integer.
  *
  * Returns:
  *   The names of the migrations applied by this call. Empty when the schema
  *   was already current.
  *
  * Errors:
- *   DatabaseError - If the lock could not be taken or a migration failed. The
- *   failing file name is included; the SQL text is not.
+ *   MigrationNotApprovedError - In gated mode, if a pending gated file is not
+ *   approved. Nothing is applied.
+ *   DatabaseError - If the lock could not be taken, a limit was reached or a
+ *   migration failed. The failing file name is included; the SQL text is not.
+ *   Error - If a limit is not a positive integer.
  */
-export async function runMigrations(pool: Pool): Promise<string[]> {
+export async function runMigrations(
+  pool: Pool,
+  rollout: MigrationRollout,
+  limits: MigrationLimits = MIGRATION_LIMITS,
+): Promise<string[]> {
+  for (const value of [limits.lockTimeoutMs, limits.statementTimeoutMs]) {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new Error("Migration limits must be positive integers of milliseconds");
+    }
+  }
   const files = await listMigrationFiles();
   let client: PoolClient;
   try {
@@ -187,6 +312,11 @@ export async function runMigrations(pool: Pool): Promise<string[]> {
 
   const applied: string[] = [];
   try {
+    // Integers checked above; SET does not take bind parameters. Waiting for
+    // another starting process to finish its migrations is bounded only by
+    // the statement limit; once this process holds the migration lock, every
+    // table lock it waits for is bounded by the lock limit too.
+    await client.query(`SET statement_timeout = ${limits.statementTimeoutMs}`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         name       TEXT        PRIMARY KEY,
@@ -194,6 +324,18 @@ export async function runMigrations(pool: Pool): Promise<string[]> {
       )
     `);
     await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_ID]);
+    await client.query(`SET lock_timeout = ${limits.lockTimeoutMs}`);
+
+    const recorded = await client.query<{ name: string }>("SELECT name FROM schema_migrations");
+    const appliedNames = new Set(recorded.rows.map((row) => row.name));
+    if (rollout.mode === "gated") {
+      const unapproved = files.filter(
+        (name) => !appliedNames.has(name) && isGated(name) && !rollout.approved.has(name),
+      );
+      if (unapproved.length > 0) {
+        throw new MigrationNotApprovedError(unapproved);
+      }
+    }
 
     for (const name of files) {
       const existing = await client.query(
@@ -229,7 +371,15 @@ export async function runMigrations(pool: Pool): Promise<string[]> {
       // The lock is released when the session ends, so a failure here cannot
       // strand the schema. Nothing to recover.
     }
-    client.release();
+    let reset = true;
+    try {
+      await client.query("RESET lock_timeout");
+      await client.query("RESET statement_timeout");
+    } catch {
+      reset = false;
+    }
+    // A connection whose limits could not be reset must not serve requests.
+    client.release(reset ? undefined : true);
   }
 }
 

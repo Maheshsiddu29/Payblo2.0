@@ -279,7 +279,7 @@ describe("payout handlers", { skip }, () => {
     await bootstrap.end();
 
     pool = createPool(TEST_DATABASE_URL, 10, schema);
-    await runMigrations(pool);
+    await runMigrations(pool, { mode: "local-scratch" });
     config = loadPersistenceConfig({
       DATABASE_URL: TEST_DATABASE_URL,
       RECIPIENT_ENCRYPTION_KEY: KEY_HEX,

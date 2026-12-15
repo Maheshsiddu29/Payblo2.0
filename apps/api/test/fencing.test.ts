@@ -13,7 +13,11 @@ import {
   markEffectStarted,
   readJob,
   recoverExpiredLeases,
+  JobKind,
 } from "../src/jobs.ts";
+
+/** Every job kind the legacy worker handles. Claims are filtered to these. */
+const LEGACY_TEST_KINDS = Object.values(JobKind);
 
 const testDatabaseUrl = (process.env.TEST_DATABASE_URL ?? "").trim();
 
@@ -76,7 +80,7 @@ describe(
       await setup.query(`CREATE SCHEMA ${schema}`);
       await setup.end();
       pool = createPool(testDatabaseUrl, 8, schema);
-      await runMigrations(pool);
+      await runMigrations(pool, { mode: "local-scratch" });
     });
 
     after(async () => {
@@ -109,22 +113,22 @@ describe(
 
     it("gives every claim its own token", async () => {
       const jobId = await freshJob("OBSERVE_ORDER");
-      const first = await claimJob(pool, "worker-a", 30);
+      const first = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
       assert.equal(first?.jobId, jobId);
       assert.ok(first?.claimToken);
       await expireLease(pool, jobId);
       await recoverExpiredLeases(pool);
-      const second = await claimJob(pool, "worker-a", 30);
+      const second = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
       assert.equal(second?.jobId, jobId);
       assert.notEqual(second?.claimToken, first?.claimToken);
     });
 
     it("lets two workers race for one job after lease expiry and only one start the effect", async () => {
       const jobId = await freshJob("START_PAYOUT");
-      const stale = await claimJob(pool, "worker-stale", 30);
+      const stale = await claimJob(pool, "worker-stale", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, jobId);
       await recoverExpiredLeases(pool);
-      const fresh = await claimJob(pool, "worker-fresh", 30);
+      const fresh = await claimJob(pool, "worker-fresh", 30, LEGACY_TEST_KINDS);
       assert.equal(fresh?.jobId, jobId);
 
       // The stale worker wakes up and tries to begin the effect. Its claim is
@@ -138,10 +142,10 @@ describe(
 
     it("refuses a stale worker's completion after its job was re-claimed", async () => {
       const jobId = await freshJob("OBSERVE_ORDER");
-      const stale = await claimJob(pool, "worker-stale", 30);
+      const stale = await claimJob(pool, "worker-stale", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, jobId);
       await recoverExpiredLeases(pool);
-      const fresh = await claimJob(pool, "worker-fresh", 30);
+      const fresh = await claimJob(pool, "worker-fresh", 30, LEGACY_TEST_KINDS);
 
       assert.equal(await completeJob(pool, jobId, tokenOf(stale)), false);
       // The job must still be held by the current claim, untouched.
@@ -152,10 +156,10 @@ describe(
 
     it("refuses a stale worker's failure after its job was re-claimed", async () => {
       const jobId = await freshJob("OBSERVE_ORDER");
-      const stale = await claimJob(pool, "worker-stale", 30);
+      const stale = await claimJob(pool, "worker-stale", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, jobId);
       await recoverExpiredLeases(pool);
-      const fresh = await claimJob(pool, "worker-fresh", 30);
+      const fresh = await claimJob(pool, "worker-fresh", 30, LEGACY_TEST_KINDS);
 
       const before = await readJob(pool, jobId);
       await assert.rejects(() => failJob(pool, jobId, tokenOf(stale), "stale failure"));
@@ -168,10 +172,10 @@ describe(
 
     it("refuses a second claim's completion made with the first claim's token", async () => {
       const jobId = await freshJob("OBSERVE_ORDER");
-      const first = await claimJob(pool, "worker-a", 30);
+      const first = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, jobId);
       await recoverExpiredLeases(pool);
-      const second = await claimJob(pool, "worker-a", 30);
+      const second = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
       assert.equal(second?.jobId, jobId);
 
       // The same worker reclaiming the job must not be able to act on its old
@@ -182,7 +186,7 @@ describe(
 
     it("grants an effect permission only once across repeated calls", async () => {
       const jobId = await freshJob("START_PAYOUT");
-      const claimed = await claimJob(pool, "worker-a", 30);
+      const claimed = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
       const results = await Promise.all(
         Array.from({ length: 5 }, () => markEffectStarted(pool, jobId, tokenOf(claimed))),
       );
@@ -191,7 +195,7 @@ describe(
 
     it("refuses to start an effect once the lease has lapsed, even for the same token", async () => {
       const jobId = await freshJob("START_PAYOUT");
-      const claimed = await claimJob(pool, "worker-a", 30);
+      const claimed = await claimJob(pool, "worker-a", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, jobId);
       assert.equal(await markEffectStarted(pool, jobId, tokenOf(claimed)), false);
       const job = await readJob(pool, jobId);
@@ -200,7 +204,7 @@ describe(
 
     it("quarantines an ambiguous external execution rather than resending it", async () => {
       const jobId = await freshJob("START_PAYOUT");
-      const claimed = await claimJob(pool, "worker-died", 30);
+      const claimed = await claimJob(pool, "worker-died", 30, LEGACY_TEST_KINDS);
       assert.equal(await markEffectStarted(pool, jobId, tokenOf(claimed)), true);
       await expireLease(pool, jobId);
       const recovered = await recoverExpiredLeases(pool);
@@ -210,7 +214,7 @@ describe(
       // claimJob takes the oldest runnable job in the whole table, and earlier
       // tests leave runnable jobs behind, so the claim is checked by identity,
       // not by asserting the queue is empty.
-      const next = await claimJob(pool, "worker-b", 30);
+      const next = await claimJob(pool, "worker-b", 30, LEGACY_TEST_KINDS);
       assert.notEqual(next?.jobId, jobId);
       assert.equal((await readJob(pool, jobId))?.state, JobState.NEEDS_RECONCILIATION);
     });
@@ -219,12 +223,12 @@ describe(
       // Recovery used to run only at startup. A lapsed claim stays CLAIMED, and
       // claimJob selects only PENDING, so under steady load it was stranded.
       const stranded = await freshJob("OBSERVE_ORDER");
-      await claimJob(pool, "worker-gone", 30);
+      await claimJob(pool, "worker-gone", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, stranded);
 
       for (let i = 0; i < 3; i += 1) {
         const busy = await freshJob("OBSERVE_ORDER");
-        const c = await claimJob(pool, "worker-busy", 30);
+        const c = await claimJob(pool, "worker-busy", 30, LEGACY_TEST_KINDS);
         assert.ok(c?.jobId !== undefined);
         await completeJob(pool, c!.jobId, tokenOf(c));
         void busy;
@@ -239,7 +243,7 @@ describe(
       // The loop used to sweep only when a pass found nothing to do. A busy
       // queue never does, so this proves the sweep happens on its own cadence.
       const stranded = await freshJob("OBSERVE_ORDER");
-      await claimJob(pool, "worker-gone", 30);
+      await claimJob(pool, "worker-gone", 30, LEGACY_TEST_KINDS);
       await expireLease(pool, stranded);
 
       // Keep the queue busy: a fresh runnable job is always available, so

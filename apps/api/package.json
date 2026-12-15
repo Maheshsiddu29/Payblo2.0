@@ -19,11 +19,19 @@
     "preflight": "node src/preflight.ts",
     "test:e2e": "node --test test/e2e/*.test.ts",
     "verify:financial": "pnpm --filter @payblo/shared build && node scripts/verify-financial.ts",
-    "swap:testnet": "node src/dex/swap-cli.ts"
+    "swap:testnet": "node src/dex/swap-cli.ts",
+    "dev:v2": "node --watch src/v2/server.ts",
+    "start:v2": "node src/v2/server.ts",
+    "preflight:v2-devnet": "node src/v2/devnet-preflight.ts",
+    "keygen:v2-devnet": "node src/v2/devnet-keygen.ts",
+    "smoke:coingecko": "node src/v2/market/smoke.ts"
   },
   "dependencies": {
     "@hiero-ledger/sdk": "2.91.0",
     "@payblo/shared": "workspace:*",
+    "@solana-program/compute-budget": "0.20.0",
+    "@solana-program/token": "0.18.0",
+    "@solana/kit": "8.6.0",
     "fastify": "5.12.8",
     "pg": "8.23.1",
     "viem": "2.58.10"

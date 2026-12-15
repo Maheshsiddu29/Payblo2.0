@@ -643,7 +643,7 @@ describe("INT01 settlement on a local chain", { skip, timeout: 240_000 }, () => 
     await bootstrap.query(`CREATE SCHEMA ${schema}`);
     await bootstrap.end();
     pool = createPool(TEST_DATABASE_URL, 10, schema);
-    await runMigrations(pool);
+    await runMigrations(pool, { mode: "local-scratch" });
     config = loadPersistenceConfig({
       DATABASE_URL: TEST_DATABASE_URL,
       RECIPIENT_ENCRYPTION_KEY: "22".repeat(32),

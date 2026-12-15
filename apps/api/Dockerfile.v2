@@ -1,0 +1,35 @@
+# Image for the v2 payment API (apps/api/src/v2). It runs beside the earlier
+# API as a separate service with its own database and secrets. Build from the
+# repository root so the workspace package @payblo/shared is in the context:
+#
+#   docker build -f apps/api/Dockerfile.v2 -t payblo-v2-api .
+#
+# No secret is baked in. Every setting comes from the platform's environment
+# and secret files at run time; see docs/v2/DEPLOYMENT.md.
+
+FROM node:24-bookworm-slim
+
+# Corepack uses the pnpm version pinned in the root package.json.
+RUN corepack enable
+WORKDIR /app
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.base.json ./
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+COPY packages/shared/package.json packages/shared/
+RUN pnpm install --frozen-lockfile --filter @payblo/api...
+
+COPY packages/shared packages/shared
+COPY apps/api apps/api
+RUN pnpm --filter @payblo/shared build && pnpm --filter @payblo/api build
+
+ENV NODE_ENV=production \
+    PORT=8790 \
+    V2_CLUSTER=solana-devnet
+EXPOSE 8790
+
+# The start script begins as root only to copy a root-owned secret mount into
+# a directory owned by `node`, then runs the API as `node` (setpriv, with
+# no-new-privs). Migrations up to 013 run on start; 014 runs only when
+# DATABASE_MIGRATIONS_APPROVED names it, and only on V2_DATABASE_NAME.
+CMD ["sh", "apps/api/scripts/v2-start.sh"]

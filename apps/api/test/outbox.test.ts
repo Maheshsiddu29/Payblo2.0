@@ -56,7 +56,7 @@ describe(
       await setup.query(`CREATE SCHEMA ${schema}`);
       await setup.end();
       pool = createPool(testDatabaseUrl, 8, schema);
-      await runMigrations(pool);
+      await runMigrations(pool, { mode: "local-scratch" });
     });
 
     afterEach(async () => {
