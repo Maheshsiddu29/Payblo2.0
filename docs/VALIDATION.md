@@ -29,6 +29,6 @@ With quote delivery held for 750 ms in a controlled test, starting the balance r
 
 ## Hosted verification
 
-The qualified Devnet release is live. After deployment, the browser smoke run passed 36/36 checks in Chromium and 28/29 in desktop WebKit. The WebKit check failed on trailing whitespace in a navigation label. Those runs exercised wallet sign-in, receipt recovery and checkout entry points without signing a transaction. A separate live wallet session confirmed that direct USDC, sponsorship and payment codes are enabled, and that fiat collection and payout execution, INR execution, SOL conversion, lending and the optional advisor are disabled. The live balance endpoint returned a USD valuation.
+The qualified Devnet release is live. After deployment, the browser smoke run passed 36/36 checks in Chromium and 28/29 in desktop WebKit. The WebKit check failed on trailing whitespace in a navigation label. Those runs exercised wallet sign-in, receipt recovery and checkout entry points without signing a transaction. A separate live wallet session confirmed that direct USDC, sponsorship and payment codes are enabled, and that payouts, INR execution, SOL conversion, lending and the optional advisor are disabled. The session also reported held USD Sandbox test collection enabled for eligible merchant setups. The live balance endpoint returned a USD valuation.
 
 Physical iPhone QR acceptance remains open. The shipped backup paths are the QR image picker, payment code and payment link.

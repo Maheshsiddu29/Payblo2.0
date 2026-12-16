@@ -23,6 +23,6 @@
 
 ## Sandbox bank payments
 
-- **Accept → Fiat payment** is paused on the public demo. Earlier USD Sandbox receipts remain available. The USDC payment can be finalized while the payout is held. A Sandbox completion represents simulated bank delivery.
+- **Accept → Fiat payment** is available for authorized merchant Sandbox tests with a verified destination. The USDC collection can finalize while the payout stays on hold. Earlier completed USD Sandbox receipts represent simulated bank delivery.
 - **Send → Bank account** is the INR personal remittance path in the locally qualified configuration. Choose a verified Indian recipient, enter INR and select **Review sandbox remittance**. Review the recipient amount, estimated and maximum USDC cost, expiry and any refund that may follow reconciliation. Execution is disabled on the public demo.
 - The checkout keeps each payment tied to its own funding options. Devnet does not provide a Jupiter SOL conversion route. See [availability and evidence](demo-evidence/README.md).

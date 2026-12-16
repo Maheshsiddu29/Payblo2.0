@@ -19,7 +19,7 @@ A customer may hold one asset while a merchant wants a predictable amount in ano
 | Send money to a Solana wallet address | USDC on Devnet. The integrated personal flow reaches a finalized receipt in local tests. |
 | Pay or accept a merchant invoice | USDC on Devnet, with a recorded 4 USDC ordinary-wallet payment. Open an invoice by link, six-digit code or QR. Physical iPhone QR acceptance for the submitted checkout still needs a retest. |
 | Review a funding option and recover a receipt | See the exact USDC debit, recipient amount, network-fee coverage and available CoinGecko price context. Activity preserves submitted payments and receipts. |
-| Accept a USD bank payment | Recorded Rapyd Sandbox workflow. A 2 USDC collection led to a completed $2.00 simulated payout with a reconciled $2.00 debit. New collections and payouts are paused on the public demo. |
+| Accept a USD bank payment | Recorded Rapyd Sandbox workflow. A 2 USDC collection led to a completed $2.00 simulated payout with a reconciled $2.00 debit. Authorized merchants can start held Sandbox test collections. Payouts are paused on the public demo. |
 | Send an INR bank remittance | Local integrated qualification for quote, collection, settlement tracking and refund behavior. A separate ₹100 Rapyd Sandbox payout completed with a $1.18 debit. INR execution is disabled on the public demo. |
 | Pay with SOL while a merchant receives USDC | A historical script-signed mainnet transaction settled 1 USDC. The submitted app keeps conversion off by default and the hosted Devnet flow has no Jupiter route. |
 
@@ -93,7 +93,7 @@ Run `pnpm typecheck` and `pnpm test` for the TypeScript workspace. Database-back
 ## Current limitations
 
 - Devnet tokens have no cash value. Sponsorship depends on available capacity and a valid setup.
-- Rapyd Sandbox simulates bank settlement. The demo displays earlier receipts. New USD collections, payouts and INR execution are disabled. INR personal remittance and refunds have local integrated coverage, plus a separate INR provider demonstration.
+- Rapyd Sandbox simulates bank settlement. The demo displays earlier receipts. USD collection is limited to authorized merchant Sandbox tests that keep settlement on hold. Payouts and INR execution are disabled. INR personal remittance and refunds have local integrated coverage, plus a separate INR provider demonstration.
 - Jupiter conversion is implemented for gated mainnet use. Hosted conversion and lending are disabled. INR merchant settlement and tokenized stock funding are outside the available demo.
 - The video link and physical iPhone acceptance evidence are pending.
 
