@@ -2,7 +2,7 @@
   "name": "payblo",
   "private": true,
   "version": "0.0.0",
-  "packageManager": "pnpm@11.19.0",
+  "packageManager": "pnpm@11.29.1",
   "engines": {
     "node": ">=22"
   },
