@@ -32,7 +32,7 @@
     "@solana-program/compute-budget": "0.20.0",
     "@solana-program/token": "0.18.0",
     "@solana/kit": "8.6.0",
-    "fastify": "5.12.8",
+    "fastify": "5.12.10",
     "pg": "8.23.1",
     "viem": "2.58.10"
   },
