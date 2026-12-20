@@ -43,19 +43,19 @@ describe("dependency security floors (api)", () => {
     assert.ok(compare(version, "5.12.10") >= 0, `fastify ${version} is below 5.12.10`);
   });
 
-  it("resolves ws 8.23.2 or later along the Solana signature-subscription path (GHSA-w7p6, GHSA-rx28)", () => {
+  it("resolves ws 8.23.4 or later along the Solana signature-subscription path (GHSA-w7p6, GHSA-rx28, GHSA-8862, GHSA-25qv)", () => {
     const kit = packageDir(API_DIR, "@solana/kit");
     const subscriptions = packageDir(kit, "@solana/rpc-subscriptions");
     const channel = packageDir(subscriptions, "@solana/rpc-subscriptions-channel-websocket");
     const version = versionAt(packageDir(channel, "ws"));
-    assert.ok(compare(version, "8.23.2") >= 0, `ws ${version} is below 8.23.2`);
+    assert.ok(compare(version, "8.23.4") >= 0, `ws ${version} is below 8.23.4`);
   });
 
-  it("locks exactly one ws version in the workspace, at 8.23.2 or later", () => {
+  it("locks exactly one ws version in the workspace, at 8.23.4 or later", () => {
     const lockfile = readFileSync(LOCKFILE, "utf8");
     const versions = new Set([...lockfile.matchAll(/^ {2}ws@(\d+\.\d+\.\d+):/gm)].map((m) => m[1]!));
     assert.equal(versions.size, 1, `ws versions in the lockfile: ${[...versions].join(", ")}`);
     const [only] = [...versions];
-    assert.ok(compare(only!, "8.23.2") >= 0, `ws ${only} is below 8.23.2`);
+    assert.ok(compare(only!, "8.23.4") >= 0, `ws ${only} is below 8.23.4`);
   });
 });
